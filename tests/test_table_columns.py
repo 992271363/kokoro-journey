@@ -221,6 +221,45 @@ check("排序后缩放排序仍开启", manager6.table.isSortingEnabled())
 manager6._render_rows()
 check("直接重绘不丢单元格", _holes(manager6) == 0)
 
+# ---------------- 按实时列排序时，实时写入不跨行污染（回归） ----------------
+def _live_write_mismatches(sort_cid: str) -> int:
+    mgr = new_manager()
+    pool = [make_app("q" + str(i), focus=100 * (i + 1), life=200 * (i + 1)) for i in range(8)]
+    mgr.refresh(pool)
+    mgr.sort_by_id(sort_cid, Qt.DescendingOrder)
+    tfc = mgr.col_index("total_focus")
+    tlc = mgr.col_index("total_lifetime")
+    base = {a.exe_path: (a.total_focus_seconds, a.total_lifetime_seconds) for a in pool}
+    running = {pool[i].exe_path: {"focus": 50 + 3 * i, "runtime_seconds": 200 + 5 * i,
+                                  "is_focused": (i % 2 == 0)} for i in range(5)}
+    for _tick in range(2):
+        for d in running.values():
+            d["focus"] += 7
+            d["runtime_seconds"] += 5
+        mgr.update_status(dict(running))
+    bad = 0
+    for r in range(mgr.table.rowCount()):
+        path = mgr.exe_path_at_row(r)
+        if path not in base:
+            continue
+        exp_f, exp_l = base[path]
+        if path in running:
+            exp_f += running[path]["focus"]
+            exp_l += running[path]["runtime_seconds"]
+        itf = mgr.table.item(r, tfc)
+        itl = mgr.table.item(r, tlc)
+        if itf is None or itl is None:
+            bad += 1
+            continue
+        if itf.data(Qt.UserRole) != exp_f or itl.data(Qt.UserRole) != exp_l:
+            bad += 1
+    return bad
+
+
+for _sort_cid in ("status", "session_focus", "session_lifetime"):
+    check("排序=" + _sort_cid + " 时实时写入不跨行污染",
+          _live_write_mismatches(_sort_cid) == 0)
+
 # ---------------- 名称回退 ----------------
 manager2 = new_manager()
 plain = make_app("plain", custom=None)

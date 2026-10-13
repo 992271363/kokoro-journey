@@ -689,6 +689,9 @@ class AppTableManager(QObject):
 
     def update_status(self, status_data: dict):
         self.table.setUpdatesEnabled(False)
+        # 写入期间必须关闭排序：排序开启时改写“排序列”会立刻重排整行，
+        # 导致同一行的后续列写到错位行上（多个 cell 数据轮换）。写完后再恢复。
+        self.table.setSortingEnabled(False)
         for row in range(self.table.rowCount()):
             exe_path = self.exe_path_at_row(row)
             st = self._rows.get(exe_path)
@@ -749,7 +752,10 @@ class AppTableManager(QObject):
             st.session_lifetime = _NOT_RUNNING
         else:
             st.status_value, st.status_text = 0, "未运行"
+        # 同 update_status：写入期间关闭排序，避免改写排序列时整行重排导致错位写入
+        self.table.setSortingEnabled(False)
         self._write_row(st)
+        self._sort.apply_after_status_update()
 
     def _on_double_clicked(self, index):
         if self._editing_rename:
