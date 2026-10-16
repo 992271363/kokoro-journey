@@ -226,7 +226,7 @@ class SettingsDialog(QDialog):
         self._nav = QListWidget()
         self._nav.setObjectName("settings_nav")
         self._nav.setFixedWidth(120)
-        self._nav.addItems(["常规", "监控与同步", "云存档", "数据"])
+        self._nav.addItems(["常规", "监控与同步", "云存档", "数据", "悬浮窗"])
         body.addWidget(self._nav)
 
         self._stack = QStackedWidget()
@@ -237,6 +237,7 @@ class SettingsDialog(QDialog):
         self._build_page_monitor()
         self._build_page_cloud()
         self._build_page_data()
+        self._build_page_float()
 
         self._nav.currentRowChanged.connect(self._stack.setCurrentIndex)
         self._nav.setCurrentRow(0)
@@ -773,6 +774,77 @@ class SettingsDialog(QDialog):
             self.proxy_hint.setText(msg)
             self.proxy_hint.setVisible(True)
 
+    def _build_page_float(self):
+        page, box = self._make_page()
+
+        box.addWidget(self._section_title("桌面悬浮窗"))
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+
+        self.check_float_enabled = QCheckBox("启用悬浮窗")
+        self.check_float_enabled.setToolTip("在桌面显示浮动的当前焦点信息窗（左方块 + 右矩形）。")
+        self.check_float_enabled.setChecked(bool(Settings().get("floatWindowEnabled", True)))
+        form.addRow(self.check_float_enabled)
+
+        self.check_float_on_top = QCheckBox("总在最前")
+        self.check_float_on_top.setChecked(bool(Settings().get("floatWindowAlwaysOnTop", True)))
+        form.addRow(self.check_float_on_top)
+
+        self.check_float_through = QCheckBox("点击穿透（鼠标透过悬浮窗）")
+        self.check_float_through.setChecked(bool(Settings().get("floatWindowClickThrough", False)))
+        form.addRow(self.check_float_through)
+
+        self.check_float_snap = QCheckBox("贴边吸附并记住位置")
+        self.check_float_snap.setChecked(bool(Settings().get("floatWindowSnapToEdge", True)))
+        form.addRow(self.check_float_snap)
+
+        self.check_float_hide_fs = QCheckBox("前台全屏应用（游戏）时自动隐藏")
+        self.check_float_hide_fs.setChecked(bool(Settings().get("floatWindowHideOnFullscreen", True)))
+        form.addRow(self.check_float_hide_fs)
+
+        self.check_float_hide_pick = QCheckBox("拾取窗口时隐藏悬浮窗")
+        self.check_float_hide_pick.setChecked(bool(Settings().get("floatWindowHideOnPick", True)))
+        form.addRow(self.check_float_hide_pick)
+        box.addLayout(form)
+
+        box.addWidget(self._section_title("外观"))
+        appear = QFormLayout()
+        appear.setContentsMargins(0, 0, 0, 0)
+
+        scale_row = QHBoxLayout()
+        self.slider_float_scale = StepSlider(Qt.Horizontal)
+        self.slider_float_scale.setRange(50, 200)
+        self.slider_float_scale.setValue(int(Settings().get("floatWindowScale", 100)))
+        self.label_float_scale = QLabel(f"{self.slider_float_scale.value()}%")
+        self.label_float_scale.setFixedWidth(48)
+        self.slider_float_scale.valueChanged.connect(
+            lambda v: self.label_float_scale.setText(f"{v}%"))
+        scale_row.addWidget(self.slider_float_scale, stretch=1)
+        scale_row.addWidget(self.label_float_scale)
+        appear.addRow("大小:", scale_row)
+
+        opacity_row = QHBoxLayout()
+        self.slider_float_opacity = StepSlider(Qt.Horizontal)
+        self.slider_float_opacity.setRange(40, 100)
+        self.slider_float_opacity.setValue(int(Settings().get("floatWindowOpacity", 100)))
+        self.label_float_opacity = QLabel(f"{self.slider_float_opacity.value()}%")
+        self.label_float_opacity.setFixedWidth(48)
+        self.slider_float_opacity.valueChanged.connect(
+            lambda v: self.label_float_opacity.setText(f"{v}%"))
+        opacity_row.addWidget(self.slider_float_opacity, stretch=1)
+        opacity_row.addWidget(self.label_float_opacity)
+        appear.addRow("不透明度:", opacity_row)
+        box.addLayout(appear)
+
+        hint = QLabel("悬浮窗显示：当前焦点应用图标与状态环、应用名、本次焦点/本次运行时长。"
+                      "内容与“固定某个应用”等高级项将在后续版本开放。")
+        hint.setWordWrap(True)
+        hint.setProperty("role", "muted")
+        box.addWidget(hint)
+
+        box.addStretch()
+        self._add_page(page)
+
     def _save_settings(self) -> bool:
         ok, msg = validate_proxy_address(self.proxy_address_edit.text())
         if self.check_cloud_use_proxy.isChecked() and not ok:
@@ -805,6 +877,19 @@ class SettingsDialog(QDialog):
         Settings().set("idleTipEnabled", self.check_idle_tip.isChecked())
         Settings().set("showTrayIcon", self.check_show_tray.isChecked())
         Settings().set("hideWindowOnPick", self.check_hide_on_pick.isChecked())
+
+        Settings().set("floatWindowEnabled", self.check_float_enabled.isChecked())
+        Settings().set("floatWindowAlwaysOnTop", self.check_float_on_top.isChecked())
+        Settings().set("floatWindowClickThrough", self.check_float_through.isChecked())
+        Settings().set("floatWindowSnapToEdge", self.check_float_snap.isChecked())
+        Settings().set("floatWindowHideOnFullscreen", self.check_float_hide_fs.isChecked())
+        Settings().set("floatWindowHideOnPick", self.check_float_hide_pick.isChecked())
+        Settings().set("floatWindowScale", self.slider_float_scale.value())
+        Settings().set("floatWindowOpacity", self.slider_float_opacity.value())
+        if hasattr(self.parent(), "apply_float_window_settings"):
+            self.parent().apply_float_window_settings()
+        if hasattr(self.parent(), "_action_float"):
+            self.parent()._action_float.setChecked(self.check_float_enabled.isChecked())
 
         Settings().set("cloudSaveEnabled", self.check_cloud_enabled.isChecked())
         Settings().set("cloudSyncOnLogin", self.check_cloud_sync_login.isChecked())
@@ -887,6 +972,15 @@ class SettingsDialog(QDialog):
         self.radio_dbl_launch.setChecked(True)
         self.radio_system.setChecked(True)
         self.radio_fmt_english.setChecked(True)
+
+        self.check_float_enabled.setChecked(True)
+        self.check_float_on_top.setChecked(True)
+        self.check_float_through.setChecked(False)
+        self.check_float_snap.setChecked(True)
+        self.check_float_hide_fs.setChecked(True)
+        self.check_float_hide_pick.setChecked(True)
+        self.slider_float_scale.setValue(100)
+        self.slider_float_opacity.setValue(100)
 
         Settings().set("tableZoom", 100)
         mw = self.parent()

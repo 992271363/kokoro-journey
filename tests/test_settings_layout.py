@@ -32,9 +32,9 @@ app.processEvents()
 
 # --- 导航与分页 ---
 nav_items = [dlg._nav.item(i).text() for i in range(dlg._nav.count())]
-check("导航 4 项且顺序正确",
-      nav_items == ["常规", "监控与同步", "云存档", "数据"])
-check("分页数量与导航一致", dlg._stack.count() == 4)
+check("导航 5 项且顺序正确",
+      nav_items == ["常规", "监控与同步", "云存档", "数据", "悬浮窗"])
+check("分页数量与导航一致", dlg._stack.count() == 5)
 check("默认选中第一页", dlg._nav.currentRow() == 0 and dlg._stack.currentIndex() == 0)
 
 
@@ -60,6 +60,10 @@ check("数据页控件", all(on_page(3, w) for w in (
     dlg.path_edit, dlg.btn_change_dir, dlg.btn_data_transfer,
     dlg.btn_clear_data, dlg.btn_clear_failed,
     dlg._label_current, dlg._label_total)))
+check("悬浮窗页控件", all(on_page(4, w) for w in (
+    dlg.check_float_enabled, dlg.check_float_on_top, dlg.check_float_through,
+    dlg.check_float_snap, dlg.check_float_hide_fs, dlg.check_float_hide_pick,
+    dlg.slider_float_scale, dlg.slider_float_opacity)))
 
 # --- 切页不丢已改值 ---
 Settings().set("syncEnabled", True)

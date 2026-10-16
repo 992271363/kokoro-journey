@@ -1043,6 +1043,10 @@ class AppTableManager(QObject):
                 return app
         return None
 
+    def app_for_path(self, exe_path: str):
+        """公开的应用查询（供悬浮窗等外部组件使用）。"""
+        return self._app_for_path(exe_path)
+
     def cancel_sort_preserve(self):
         self._sort.unfreeze()
 

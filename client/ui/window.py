@@ -26,6 +26,7 @@ from ui.settings import CloseAskDialog, SettingsDialog, ZoomDialog
 from ui.transfer import DataTransferDialog
 from ui.widgets import StyledSizeGrip, ChineseMenuLineEdit
 from ui.picker import PickOverlay, PickButton
+from ui.float_window import FloatWindow
 from ui.theme import get_system_theme
 from ui import table_columns as tc
 from util.search import make_search_keywords, matches_search_keywords
@@ -510,6 +511,7 @@ class Mywindow(QMainWindow):
 
         # ---- 系统托盘 ----
         self._setup_tray_icon()
+        self._setup_float_window()
 
         # ---- 信号连接 ----
         self.pushButton_procs.clicked.connect(self.open_add_app_dialog)
@@ -669,6 +671,8 @@ class Mywindow(QMainWindow):
             self._settings.set("monitorEnabled", True)
             self.table_manager.cancel_sort_preserve()
             self.statusBar().showMessage("监控已恢复", 3000)
+            if getattr(self, "float_window", None) is not None:
+                self.float_window.on_paused(False)
         else:
             self.monitor_controller.pause()
             self.btn_monitor_toggle.setText("恢复监控")
@@ -676,12 +680,19 @@ class Mywindow(QMainWindow):
             self.btn_monitor_toggle.setStyle(self.btn_monitor_toggle.style())
             self._settings.set("monitorEnabled", False)
             self.statusBar().showMessage("监控已暂停")
+            if getattr(self, "float_window", None) is not None:
+                self.float_window.on_paused(True)
 
     def _setup_tray_icon(self):
         self._tray_icon = QSystemTrayIcon(self._app_icon, self)
 
         tray_menu = QMenu()
         action_show = tray_menu.addAction("显示主窗口")
+        tray_menu.addSeparator()
+        self._action_float = tray_menu.addAction("悬浮窗")
+        self._action_float.setCheckable(True)
+        self._action_float.setChecked(bool(self._settings.get("floatWindowEnabled", True)))
+        self._action_float.toggled.connect(self._on_tray_toggle_float)
         tray_menu.addSeparator()
         action_settings = tray_menu.addAction("设置...")
         tray_menu.addSeparator()
@@ -695,6 +706,47 @@ class Mywindow(QMainWindow):
         self._tray_icon.activated.connect(self._on_tray_activated)
         if self._settings.get("showTrayIcon", True):
             self._tray_icon.show()
+
+    def _on_tray_toggle_float(self, checked: bool):
+        self._settings.set("floatWindowEnabled", checked)
+        self.apply_float_window_settings()
+
+    # ---- 悬浮窗 ----
+    def _setup_float_window(self):
+        self.float_window = FloatWindow(None, self._app_icon)
+        self.float_window.set_app_name_provider(self._float_app_name)
+        self.float_window.activated.connect(self._tray_show_window)
+        self.float_window.request_settings.connect(self.open_settings_dialog)
+
+        self.monitor_controller.status_updated.connect(self.float_window.on_status)
+        self.monitor_controller.user_went_idle.connect(lambda: self.float_window.on_idle(True))
+        self.monitor_controller.user_came_back.connect(lambda: self.float_window.on_idle(False))
+
+        if not self._settings.get("monitorEnabled", True):
+            self.float_window.on_paused(True)
+        self.apply_float_window_settings()
+
+    def _float_app_name(self, exe_path: str) -> str:
+        app = None
+        if hasattr(self.table_manager, "app_for_path"):
+            app = self.table_manager.app_for_path(exe_path)
+        if app is None:
+            return ""
+        return tc.display_name(app)
+
+    def apply_float_window_settings(self):
+        fw = getattr(self, "float_window", None)
+        if fw is None:
+            return
+        enabled = bool(self._settings.get("floatWindowEnabled", True)) and bool(
+            self._settings.get("monitorEnabled", True))
+        fw.apply_settings()
+        fw.set_enabled(enabled)
+
+    def set_float_pick_mode(self, on: bool):
+        fw = getattr(self, "float_window", None)
+        if fw is not None:
+            fw.set_pick_mode(on)
 
     def _apply_tray_visibility(self):
         if self._settings.get("showTrayIcon", True):
@@ -1349,6 +1401,7 @@ class Mywindow(QMainWindow):
         menu.exec(global_pos)
 
     def _restore_main_after_pick(self):
+        self.set_float_pick_mode(False)
         if getattr(self, "_pick_hid_main", False):
             if getattr(self, "_pick_was_maximized", False):
                 self.showMaximized()
@@ -1360,6 +1413,7 @@ class Mywindow(QMainWindow):
 
     def start_pick_window(self):
         QApplication.instance().installEventFilter(self._right_click_blocker)
+        self.set_float_pick_mode(True)
 
         self._pick_hid_main = bool(self._settings.get("hideWindowOnPick", True))
         if self._pick_hid_main:
@@ -1524,6 +1578,8 @@ class Mywindow(QMainWindow):
         if hasattr(self, "_size_grip"):
             self._size_grip.set_dark_mode(is_dark)
         self._apply_depth(is_dark)
+        if getattr(self, "float_window", None) is not None:
+            self.float_window.update()
 
     def _apply_depth(self, is_dark: bool):
         if not hasattr(self, "tableWidget"):
@@ -1750,6 +1806,11 @@ class Mywindow(QMainWindow):
             pass
 
     def _do_graceful_shutdown(self):
+        try:
+            if getattr(self, "float_window", None) is not None:
+                self.float_window.close()
+        except Exception:
+            pass
         session_runtime = int((datetime.datetime.now() - self._app_start_time).total_seconds())
         if session_runtime > 0:
             total = self._settings.get("appTotalRuntime", 0) + session_runtime
