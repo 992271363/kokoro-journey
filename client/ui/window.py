@@ -133,6 +133,7 @@ from ui.dialogs import AppDetailDialog, ClosingDialog, AddAppDialog
 from ui.login import LoginDialog
 from ui.stats import StatsDialog
 from ui.analysis import AnalysisDialog
+from ui.ai_review import AiReviewDialog
 from core.monitor import retry_failed_sessions, get_failed_queue_count
 
 
@@ -333,6 +334,12 @@ class Mywindow(QMainWindow):
         toolbar.addWidget(self.btn_analysis)
         toolbar.addWidget(self._add_spacer(3))
 
+        self.btn_ai = QPushButton("AI 评价")
+        self.btn_ai.setToolTip("让 AI 点评你的使用习惯与常用软件")
+        self.btn_ai.setFixedHeight(48)
+        toolbar.addWidget(self.btn_ai)
+        toolbar.addWidget(self._add_spacer(3))
+
         # ---- 账号入口：账号按钮 + 下拉菜单（登录/未登录共用）----
         self.account_button = QPushButton("登录")
         self.account_button.setObjectName("account_button")
@@ -388,6 +395,9 @@ class Mywindow(QMainWindow):
         a = QAction("分析", self)
         a.setShortcut(QKeySequence("Ctrl+Shift+T"))
         a.triggered.connect(self.open_analysis)
+        vm.addAction(a)
+        a = QAction("AI 评价", self)
+        a.triggered.connect(self.open_ai_review)
         vm.addAction(a)
         a = QAction("分组管理…", self)
         a.triggered.connect(self._open_group_dialog)
@@ -522,6 +532,7 @@ class Mywindow(QMainWindow):
         self.settings_button.clicked.connect(self.open_settings_dialog)
         self.btn_stats.clicked.connect(self.open_stats)
         self.btn_analysis.clicked.connect(self.open_analysis)
+        self.btn_ai.clicked.connect(self.open_ai_review)
 
         # ---- 运行统计 ----
         self._app_start_time = datetime.datetime.now()
@@ -583,6 +594,8 @@ class Mywindow(QMainWindow):
             self.btn_stats.setVisible(show_secondary)
         if hasattr(self, "btn_analysis"):
             self.btn_analysis.setVisible(show_secondary)
+        if hasattr(self, "btn_ai"):
+            self.btn_ai.setVisible(show_secondary)
 
     def _is_dark_theme(self) -> bool:
         mode = Settings().get("themeMode", "system")
@@ -1722,6 +1735,9 @@ class Mywindow(QMainWindow):
 
     def open_analysis(self):
         AnalysisDialog(parent=self).exec()
+
+    def open_ai_review(self):
+        AiReviewDialog(parent=self).exec()
 
     def run_immediate_sync(self):
         if not self.token:
