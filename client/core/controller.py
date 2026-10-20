@@ -7,7 +7,7 @@ from typing import List
 
 class MonitorController(QObject):
     status_updated = Signal(dict)
-    session_finished = Signal(str, int)
+    session_finished = Signal(str, str, int)
     session_save_failed = Signal(str, str)
     user_went_idle = Signal()
     user_came_back = Signal()

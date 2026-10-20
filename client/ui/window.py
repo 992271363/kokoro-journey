@@ -1191,8 +1191,10 @@ class Mywindow(QMainWindow):
         self.table_manager.refresh(apps, skip_width_hint=skip_width_hint, preserve_sort=preserve_sort)
         self._apply_table_search()
 
-    def _on_session_finished(self, exe_name, duration):
-        self._refresh_table(skip_width_hint=True, preserve_sort=True)
+    def _on_session_finished(self, exe_path, exe_name, duration):
+        # 只更新刚结束的那一行；找不到该行时才回退整表刷新。
+        if not self.table_manager.update_totals_for_path(exe_path):
+            self._refresh_table(skip_width_hint=True, preserve_sort=True)
         self._maybe_auto_upload_save(exe_name)
 
     # ---------------- 云存档自动化（P2） ----------------
@@ -1780,14 +1782,25 @@ class Mywindow(QMainWindow):
             self._tray_icon.setIcon(self._app_icon)
 
     def _retry_failed_sessions(self):
-        success, remaining = retry_failed_sessions()
+        # 队列重试涉及数据库写入，放到后台线程，避免卡住 UI。
+        if getattr(self, "_retry_inflight", False):
+            return
+        self._retry_inflight = True
+
+        def task(progress_cb=None):
+            success, remaining = retry_failed_sessions()
+            return success, (success, remaining)
+
+        self._run_bg_worker(task, self._on_retry_failed_done)
+
+    def _on_retry_failed_done(self, ok, result):
+        self._retry_inflight = False
+        success, remaining = result if isinstance(result, tuple) else (0, 0)
         if success > 0:
             self._refresh_table()
             self.statusBar().showMessage(
                 f"成功恢复 {success} 条会话记录，剩余 {remaining} 条待重试", 5000
             )
-        elif remaining > 0:
-            pass
 
     def update_status_bar(self, msg: str):
         self.statusBar().showMessage(msg, 5000)

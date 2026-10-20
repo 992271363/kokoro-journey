@@ -711,6 +711,36 @@ class AppTableManager(QObject):
         return (st.status_value, st.status_text, st.session_focus,
                 st.session_lifetime, st.base_focus, st.base_lifetime, st.running)
 
+    def update_totals_for_path(self, exe_path: str) -> bool:
+        """会话结束后只刷新该行的累计值；返回 False 时调用方可回退整表刷新。"""
+        st = self._rows.get(exe_path)
+        if st is None:
+            return False
+        app = AppRepository.get_app_by_path(exe_path)
+        if app is None:
+            return False
+        summary = app.summary
+        st.base_focus = int(summary.total_focus_time_seconds or 0) if summary else 0
+        st.base_lifetime = int(summary.total_lifetime_seconds or 0) if summary else 0
+        st.running = False
+        st.focused = False
+        st.session_focus = _NOT_RUNNING
+        st.session_lifetime = _NOT_RUNNING
+        if app.is_path_exist and app.is_watched:
+            st.status_value, st.status_text = 0, "未运行"
+        else:
+            self._reset_row_status(st)
+        # 排序开启时写入会立刻重排行，必须与整表刷新一样先关闭排序。
+        was_sorting = self.table.isSortingEnabled()
+        self.table.setSortingEnabled(False)
+        try:
+            self._write_row(st)
+        finally:
+            if was_sorting:
+                self.table.setSortingEnabled(True)
+                self._sort.resync()
+        return True
+
     def update_status(self, status_data: dict):
         self.table.setUpdatesEnabled(False)
         # 写入期间必须关闭排序：排序开启时改写“排序列”会立刻重排整行，

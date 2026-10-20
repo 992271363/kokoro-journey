@@ -8,8 +8,11 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QTableWidget
 
 from db.repository import AppInfo
+from db.database import SessionLocal
+from db.models import WatchedApplication, AppUsageSummary
 from ui.table import AppTableManager, should_offer_le_launch
 from util.config import Settings
+from util.path import normalize_exe_path
 
 _common.ensure_db()
 
@@ -117,6 +120,33 @@ check("状态变化时重绘该行", third > 0)
 icon_a = manager._create_status_icon("#E76F51")
 icon_b = manager._create_status_icon("#E76F51")
 check("状态图标缓存命中同一对象", icon_a is icon_b)
+
+# P2-2：会话结束后只更新该行，不重建整表
+_inc_path = normalize_exe_path(r"c:\test\inc.exe")
+db = SessionLocal()
+try:
+    w = db.query(WatchedApplication).filter_by(executable_path=_inc_path).first()
+    if w is None:
+        w = WatchedApplication(executable_path=_inc_path, executable_name="inc.exe")
+        db.add(w)
+        db.flush()
+    s = db.query(AppUsageSummary).filter_by(application_id=w.id).first()
+    if s is None:
+        s = AppUsageSummary(application_id=w.id)
+        db.add(s)
+    s.total_focus_time_seconds = 42
+    s.total_lifetime_seconds = 99
+    db.commit()
+finally:
+    db.close()
+
+manager2 = AppTableManager(QTableWidget(), None, settings)
+manager2.refresh([make_app(r"c:\test\inc.exe")])
+check("增量更新命中已有行", manager2.update_totals_for_path(r"c:\test\inc.exe") is True)
+st = manager2._rows[r"c:\test\inc.exe"]
+check("增量更新读取到最新累计值", (st.base_focus, st.base_lifetime) == (42, 99))
+check("增量更新后状态为未运行", (st.status_value, st.status_text) == (0, "未运行"))
+check("未知路径回退整表刷新", manager2.update_totals_for_path(r"c:\test\nope.exe") is False)
 
 
 settings.set("tableDoubleClickAction", "launch")

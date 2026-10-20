@@ -340,7 +340,7 @@ class ActiveSession:
 
 class GlobalMonitorWorker(QObject):
     status_updated = Signal(dict)
-    session_finished = Signal(str, int)
+    session_finished = Signal(str, str, int)
     session_save_failed = Signal(str, str)
     user_went_idle = Signal()
     user_came_back = Signal()
@@ -596,7 +596,8 @@ class GlobalMonitorWorker(QObject):
                                    start_time=session.start_time,
                                    end_time=end_time,
                                    focus_intervals=session.focus_intervals)
-            self.session_finished.emit(session.exe_name, int((end_time - session.start_time).total_seconds()))
+            self.session_finished.emit(session.exe_path, session.exe_name,
+                                       int((end_time - session.start_time).total_seconds()))
         except Exception as e:
             # 不再静默吞掉：写入文件队列，并通知 UI
             db.rollback()
