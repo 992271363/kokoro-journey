@@ -371,6 +371,32 @@ def merge_import_json(filepath: str, dry_run: bool = False,
                 WatchedApplication.executable_path == exe_path
             ).first()
 
+            if dry_run:
+                # 试运行只读：不创建应用/会话，只统计“将会新增/更新什么”。
+                if existing:
+                    stats["apps_updated"] += 1
+                    if progress_callback:
+                        progress_callback(f"[UPDATE] {exe_name}")
+                    summary = db.query(AppUsageSummary).filter_by(
+                        application_id=existing.id).first()
+                else:
+                    stats["apps_added"] += 1
+                    if progress_callback:
+                        progress_callback(f"[ADD] {exe_name}")
+                    summary = None
+                for s in app_data.get("sessions", []):
+                    if not s.get("start_time"):
+                        continue
+                    start_time = datetime.fromisoformat(s["start_time"])
+                    if summary and db.query(ProcessSession).filter_by(
+                            summary_id=summary.id,
+                            session_start_time=start_time).first():
+                        continue
+                    stats["sessions_added"] += 1
+                if progress_callback:
+                    progress_callback(f"[DONE] {exe_name} ({i+1}/{len(apps)})")
+                continue
+
             if existing:
                 app = existing
                 stats["apps_updated"] += 1
@@ -447,6 +473,8 @@ def merge_import_json(filepath: str, dry_run: bool = False,
                             focus_duration_seconds=int(a.get("focus_hours", 0) * 3600),
                         )
                         db.add(activity)
+                    # autoflush=False：重建日统计前必须显式落盘，否则焦点区间不可见。
+                    db.flush()
                     stats["sessions_added"] += 1
 
             if progress_callback:

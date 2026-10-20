@@ -1,5 +1,6 @@
 uvicorn[standard]
 fastapi
+httpx
 sqlalchemy
 PyMySQL
 passlib[bcrypt]
