@@ -263,3 +263,6 @@ backend/uploads/
 
 # 构建时生成的版本信息（构建脚本编译后删除）
 /client/_build_info.py
+
+# 本地规划/笔记（不上传）
+/notes/

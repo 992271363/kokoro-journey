@@ -39,32 +39,14 @@ debug_log(f"log file={_DEBUG_LOG}")
 
 def enable_dpi_awareness():
     """
-    最好在 QApplication 创建之前调用。
-    如果你的 main.py 已经更早创建了 QApplication，
-    请把这个函数挪到 main.py 最开头执行。
+    最好在 QApplication 创建之前调用（main.py 已在最开头调用 util.dpi 版本）。
+    这里保留同名入口并记录日志，供单独运行本模块时使用。
     """
-    try:
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(
-            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-        )
-        debug_log("DPI awareness: PER_MONITOR_AWARE_V2")
-        return
-    except Exception:
-        debug_log("DPI awareness: SetProcessDpiAwarenessContext failed")
+    from util.dpi import enable_dpi_awareness as _enable
 
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        debug_log("DPI awareness: SetProcessDpiAwareness(2)")
-        return
-    except Exception:
-        debug_log("DPI awareness: SetProcessDpiAwareness failed")
-
-    try:
-        ctypes.windll.user32.SetProcessDPIAware()
-        debug_log("DPI awareness: SetProcessDPIAware")
-    except Exception:
-        debug_log("DPI awareness: SetProcessDPIAware failed")
+    ok = _enable()
+    debug_log("DPI awareness: " + ("ok" if ok else "failed"))
+    return ok
 
 
 enable_dpi_awareness()

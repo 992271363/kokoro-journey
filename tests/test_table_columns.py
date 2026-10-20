@@ -221,6 +221,33 @@ check("排序后缩放排序仍开启", manager6.table.isSortingEnabled())
 manager6._render_rows()
 check("直接重绘不丢单元格", _holes(manager6) == 0)
 
+# ---------------- 图标列宽随缩放自适应（回归：横向裁切） ----------------
+mgr_icon = new_manager()
+mgr_icon.refresh([make_app("z1", focus=1, life=1)])
+_icol = mgr_icon.col_index("icon")
+_INSET = 12          # QSS item padding 6px 8px → 可用内宽 ≈ 列宽 - 12
+_DRAWN_CAP = 32      # QIcon 不放大，最多绘制到源图 32px
+
+mgr_icon.apply_zoom(1.0)
+check("100%：图标列宽=默认 34且外观不变",
+      mgr_icon.table.columnWidth(_icol) == tc.COLUMNS["icon"].width)
+check("100%：列宽足以容纳图标",
+      mgr_icon.table.columnWidth(_icol)
+      >= min(mgr_icon.table.iconSize().width(), _DRAWN_CAP) + _INSET)
+
+for _f in (1.25, 1.5, 2.0):
+    mgr_icon.apply_zoom(_f)
+    _iw = min(mgr_icon.table.iconSize().width(), _DRAWN_CAP)
+    check(f"{int(_f * 100)}%：图标列宽 ≥ 图标+内边距（不被裁切）",
+          mgr_icon.table.columnWidth(_icol) >= _iw + _INSET)
+
+mgr_icon.apply_zoom(1.5)
+mgr_icon.set_columns(mgr_icon.order_ids, mgr_icon.visible_ids)
+_icol2 = mgr_icon.col_index("icon")
+check("重设列后图标列宽仍自适应",
+      mgr_icon.table.columnWidth(_icol2)
+      >= min(mgr_icon.table.iconSize().width(), _DRAWN_CAP) + _INSET)
+
 # ---------------- 按实时列排序时，实时写入不跨行污染（回归） ----------------
 def _live_write_mismatches(sort_cid: str) -> int:
     mgr = new_manager()

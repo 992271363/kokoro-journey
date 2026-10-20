@@ -30,6 +30,7 @@ from ui.float_window import FloatWindow
 from ui.theme import get_system_theme
 from ui import table_columns as tc
 from util.search import make_search_keywords, matches_search_keywords
+from util.shutdown import wait_for_thread
 from util import le
 from version import VERSION
 
@@ -519,6 +520,12 @@ class Mywindow(QMainWindow):
         self._retry_timer.timeout.connect(self._retry_failed_sessions)
         self._retry_timer.start()
 
+        # 搜索框防抖：连续输入时只在停顿后过滤一次，避免每按一键扫描全表。
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._apply_table_search)
+
         # ---- 系统托盘 ----
         self._setup_tray_icon()
         self._setup_float_window()
@@ -527,7 +534,7 @@ class Mywindow(QMainWindow):
         self.pushButton_procs.clicked.connect(self.open_add_app_dialog)
         self.btn_crosshair.pick_requested.connect(self.start_pick_window)
         self.btn_crosshair.right_clicked.connect(self._show_pick_button_menu)
-        self.search_edit.textChanged.connect(self._apply_table_search)
+        self.search_edit.textChanged.connect(self._search_timer.start)
         self.btn_monitor_toggle.clicked.connect(self._toggle_monitor)
         self.settings_button.clicked.connect(self.open_settings_dialog)
         self.btn_stats.clicked.connect(self.open_stats)
@@ -699,7 +706,12 @@ class Mywindow(QMainWindow):
     def _setup_tray_icon(self):
         self._tray_icon = QSystemTrayIcon(self._app_icon, self)
 
-        tray_menu = QMenu()
+        # 传 parent 并持有引用：QSystemTrayIcon.setContextMenu 不接管所有权，
+        # 局部变量被 GC 后菜单会失效（右键无反应/空白）。
+        if getattr(self, "_tray_menu", None) is not None:
+            self._tray_menu.deleteLater()
+        self._tray_menu = QMenu(self)
+        tray_menu = self._tray_menu
         action_show = tray_menu.addAction("显示主窗口")
         tray_menu.addSeparator()
         self._action_float = tray_menu.addAction("悬浮窗")
@@ -1843,6 +1855,10 @@ class Mywindow(QMainWindow):
             timeout_ms=1500, dialog=self._closing_dialog, status_text="正在停止进程监控"
         )
 
+        # 监控停止时可能触发会话入库并派发云同步任务，这里一并等待收尾。
+        self._closing_dialog.set_status("正在等待后台任务结束...")
+        self._wait_background_threads()
+
         self._closing_dialog.set_status("正在停止同步服务...")
         self.sync_controller.stop(
             timeout_ms=3000, dialog=self._closing_dialog, status_text="正在停止同步服务"
@@ -1851,6 +1867,22 @@ class Mywindow(QMainWindow):
         self._closing_dialog.set_status("保存完成，正在关闭...")
         QApplication.processEvents()
         QTimer.singleShot(300, self._finish_close_event)
+
+    def _wait_background_threads(self, timeout_ms=2000):
+        """等待自动登录/云存档等后台线程结束，避免退出时销毁运行中的 QThread。"""
+        deadline = time.time() * 1000 + timeout_ms
+        threads = []
+        login_thread = getattr(self, "_autologin_thread", None)
+        if login_thread is not None and login_thread.isRunning():
+            threads.append(login_thread)
+        for thread, _worker in list(getattr(self, "_bg_threads", [])):
+            if thread.isRunning():
+                threads.append(thread)
+        for thread in threads:
+            remaining = int(deadline - time.time() * 1000)
+            if remaining <= 0:
+                break
+            wait_for_thread(thread, remaining, self._closing_dialog, "正在等待后台任务")
 
     def _finish_close_event(self):
         if self._closing_dialog:

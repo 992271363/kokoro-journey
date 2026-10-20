@@ -3,7 +3,7 @@ import os
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy import distinct, func
 
 from db.database import SessionLocal
@@ -61,11 +61,15 @@ class AppRepository:
                     db.query(AppGroupAssociation).filter_by(group_id=group_filter).all()
                 ]
                 apps = db.query(WatchedApplication).options(
-                    joinedload(WatchedApplication.summary)
+                    joinedload(WatchedApplication.summary),
+                    selectinload(WatchedApplication.groups),
+                    selectinload(WatchedApplication.color_tags),
                 ).filter(WatchedApplication.id.in_(app_ids)).all()
             else:
                 apps = db.query(WatchedApplication).options(
-                    joinedload(WatchedApplication.summary)
+                    joinedload(WatchedApplication.summary),
+                    selectinload(WatchedApplication.groups),
+                    selectinload(WatchedApplication.color_tags),
                 ).all()
 
             result = []
@@ -304,8 +308,12 @@ class AppRepository:
         exe_path = normalize_exe_path(exe_path)
         db = SessionLocal()
         try:
+            # session 关闭前把 UI 会访问的关系一并加载，避免返回对象后
+            # 懒加载触发 DetachedInstanceError。
             return db.query(WatchedApplication).options(
-                joinedload(WatchedApplication.summary)
+                joinedload(WatchedApplication.summary),
+                selectinload(WatchedApplication.groups),
+                selectinload(WatchedApplication.color_tags),
             ).filter_by(executable_path=exe_path).first()
         finally:
             db.close()

@@ -798,6 +798,11 @@ class SettingsDialog(QDialog):
         self.check_float_snap.setChecked(bool(Settings().get("floatWindowSnapToEdge", True)))
         form.addRow(self.check_float_snap)
 
+        self.check_float_collapse = QCheckBox("吸附后自动收起（悬停展开）")
+        self.check_float_collapse.setToolTip("贴边吸附后收成很薄的梯形标签，鼠标悬停自动展开、移开再收起。")
+        self.check_float_collapse.setChecked(bool(Settings().get("floatWindowAutoCollapse", True)))
+        form.addRow(self.check_float_collapse)
+
         self.check_float_hide_fs = QCheckBox("前台全屏应用（游戏）时自动隐藏")
         self.check_float_hide_fs.setChecked(bool(Settings().get("floatWindowHideOnFullscreen", True)))
         form.addRow(self.check_float_hide_fs)
@@ -882,6 +887,7 @@ class SettingsDialog(QDialog):
         Settings().set("floatWindowAlwaysOnTop", self.check_float_on_top.isChecked())
         Settings().set("floatWindowClickThrough", self.check_float_through.isChecked())
         Settings().set("floatWindowSnapToEdge", self.check_float_snap.isChecked())
+        Settings().set("floatWindowAutoCollapse", self.check_float_collapse.isChecked())
         Settings().set("floatWindowHideOnFullscreen", self.check_float_hide_fs.isChecked())
         Settings().set("floatWindowHideOnPick", self.check_float_hide_pick.isChecked())
         Settings().set("floatWindowScale", self.slider_float_scale.value())
@@ -977,6 +983,7 @@ class SettingsDialog(QDialog):
         self.check_float_on_top.setChecked(True)
         self.check_float_through.setChecked(False)
         self.check_float_snap.setChecked(True)
+        self.check_float_collapse.setChecked(True)
         self.check_float_hide_fs.setChecked(True)
         self.check_float_hide_pick.setChecked(True)
         self.slider_float_scale.setValue(100)

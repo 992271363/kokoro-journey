@@ -14,6 +14,9 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CLIENT = os.path.join(os.path.dirname(_HERE), "client")
 
+# 单个测试脚本的超时（秒）。可用环境变量覆盖；防止挂死的 Qt 事件循环拖垮整套。
+_TIMEOUT = int(os.environ.get("KOKORO_TEST_TIMEOUT", "300"))
+
 
 def discover(filters):
     tests = sorted(glob.glob(os.path.join(_HERE, "test_*.py")))
@@ -35,8 +38,14 @@ def main():
         print(f"RUN  {name}", flush=True)
         env = dict(os.environ)
         env["QT_QPA_PLATFORM"] = "offscreen"
-        proc = subprocess.run([sys.executable, test], cwd=_CLIENT, env=env)
-        (passed if proc.returncode == 0 else failed).append(name)
+        try:
+            proc = subprocess.run([sys.executable, test], cwd=_CLIENT, env=env,
+                                  timeout=_TIMEOUT)
+            code = proc.returncode
+        except subprocess.TimeoutExpired:
+            print(f"TIMEOUT  {name}（超过 {_TIMEOUT}s，已终止）", flush=True)
+            code = -1
+        (passed if code == 0 else failed).append(name)
 
     print("=" * 60, flush=True)
     print(f"通过 {len(passed)} / {len(tests)}", flush=True)

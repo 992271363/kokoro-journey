@@ -91,6 +91,34 @@ check("未勾选 LE → 提供一次性入口", should_offer_le_launch(False) is
 check("已勾选 LE → 不提供一次性入口", should_offer_le_launch(True) is False)
 check("按路径取到应用信息", manager._app_for_path(r"c:\games\b.exe").launch_with_le is True)
 
+# P2-1：状态未变化的行不重绘；图标按颜色/尺寸缓存
+rendered = []
+orig_render = manager._render_cell
+
+
+def counting_render(cid, st):
+    rendered.append(cid)
+    return orig_render(cid, st)
+
+
+manager._render_cell = counting_render
+status = {r"c:\games\a.exe": {"focus": 10, "runtime_seconds": 20, "is_focused": False}}
+manager.update_status(status)
+first = len(rendered)
+manager.update_status(status)
+second = len(rendered) - first
+manager.update_status({r"c:\games\a.exe": {"focus": 11, "runtime_seconds": 21,
+                                          "is_focused": False}})
+third = len(rendered) - first - second
+manager._render_cell = orig_render
+check("状态未变化时不重绘", first > 0 and second == 0)
+check("状态变化时重绘该行", third > 0)
+
+icon_a = manager._create_status_icon("#E76F51")
+icon_b = manager._create_status_icon("#E76F51")
+check("状态图标缓存命中同一对象", icon_a is icon_b)
+
+
 settings.set("tableDoubleClickAction", "launch")
 
 print("ALL PASS" if ok else "SOME FAILED")

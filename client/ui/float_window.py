@@ -3,6 +3,9 @@
 设计要点：
 - 无边框、置顶（可关）、Qt.Tool（不进任务栏）、半透明、不抢焦点。
 - 可拖动、贴边吸附、记住位置；可选“点击穿透”“锁定位置”。
+- 贴边吸附后自动收起为很薄的梯形标签（箭头指向屏幕内侧，与吸附方向相反），
+  鼠标悬停自动展开、移开再收起；可用设置项/右键菜单开关。悬停/移开用全局光标
+  轮询判定（而非 enter/leave 事件），避免窗口缩放触发系统鼠标跟踪重置造成的闪烁。
 - 真置顶：除创建时设 WS_EX_TOPMOST 外，监听系统窗口事件（前台变化 /
   新出现的全屏置顶窗口）即时重新夺顶，另有低速兜底；以压在缩放器
   （Magpie / Lossless Scaling）输出之上。
@@ -12,13 +15,14 @@
 """
 from __future__ import annotations
 
+import math
 import os
 from typing import Callable, Optional
 
 import psutil
 from PySide6.QtCore import Qt, QPoint, QRectF, QTimer, Signal
-from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QImage, QPainter,
-                           QPainterPath, QPen, QPixmap)
+from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QIcon, QImage,
+                           QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from util.config import Settings
@@ -36,6 +40,11 @@ _STATE_COLORS = {
     "paused": "#94a3b8",
     "none": "#64748b",
 }
+
+# 右侧圆角矩形的圆角半径（× scale）。文本右侧留白必须不小于它，
+# 否则末行（“本次运行 …秒”）最后一个字符会被圆角切掉。
+_RECT_CORNER = 12.0
+_TEXT_RIGHT_PAD = _RECT_CORNER + 4.0   # 圆角半径 + 4px 余量
 
 
 class FloatWindow(QWidget):
@@ -66,6 +75,14 @@ class FloatWindow(QWidget):
         self._hide_on_fullscreen = True
         self._pick_mode = False
         self._locked = False
+        self._auto_collapse = True
+
+        # ---- 收起（贴边薄梯形）----
+        self._collapsed = False
+        self._collapse_edge = ""       # left / right / top / bottom
+        self._hover_expanded = False   # 当前展开是否由鼠标悬停触发
+        self._suppress_collapse = False
+        self._expanded_pos = QPoint()
 
         # ---- 运行状态 ----
         self._name_provider: Optional[Callable[[str], str]] = None
@@ -110,6 +127,11 @@ class FloatWindow(QWidget):
         self._topmost_timer.setInterval(4000)
         self._topmost_timer.timeout.connect(self._ensure_topmost)
 
+        # ---- 收起后的悬停展开/移开收起：用全局光标轮询，避免 enter/leave 抖动 ----
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setInterval(100)
+        self._hover_timer.timeout.connect(lambda: self._hover_update(QCursor.pos()))
+
     # ------------------------------------------------------------------ API
     def set_app_name_provider(self, provider: Callable[[str], str]):
         self._name_provider = provider
@@ -135,6 +157,9 @@ class FloatWindow(QWidget):
         self._click_through = bool(s.get("floatWindowClickThrough", False))
         self._snap = bool(s.get("floatWindowSnapToEdge", True))
         self._hide_on_fullscreen = bool(s.get("floatWindowHideOnFullscreen", True))
+        self._auto_collapse = bool(s.get("floatWindowAutoCollapse", True))
+        if not self._auto_collapse and self._collapsed:
+            self._expand()
         self._apply_flags()
         self._apply_geometry()
         self.setWindowOpacity(self._opacity)
@@ -149,14 +174,20 @@ class FloatWindow(QWidget):
     def set_enabled(self, enabled: bool):
         self._enabled = bool(enabled)
         if self._enabled:
+            if self._collapsed:
+                self._expand()
             self.apply_settings()
             self._restore_pos()
             self.show()
             self._fg_timer.start()
+            self._hover_timer.start()
             self._sync_topmost()
         else:
+            if self._collapsed:
+                self._expand()
             self._fs_timer.stop()
             self._fg_timer.stop()
+            self._hover_timer.stop()
             self._sync_topmost()
             self.hide()
 
@@ -335,7 +366,7 @@ class FloatWindow(QWidget):
         d = 48.0 * s           # 左侧容器边长（圆角方形）
         rh = 40.0 * s          # 右侧矩形高度（略低于容器，容器盖住矩形左端）
         margin = 6.0 * s
-        pad = 10.0 * s         # 文本左右内边距
+        pad = _TEXT_RIGHT_PAD * s   # 文本右侧内边距（覆盖圆角，避免末字被裁）
         inset = 6.0 * s        # 文本与容器的间距
 
         name_font = QFont(self.font())
@@ -347,25 +378,107 @@ class FloatWindow(QWidget):
         fm_sub = QFontMetrics(sub_font)
 
         name, focus_text, run_text = self._lines
-        text_w = max(
-            fm_name.horizontalAdvance(name or ""),
+        name_w = fm_name.horizontalAdvance(name or "")
+        sub_w = max(
             fm_sub.horizontalAdvance("本次焦点 " + focus_text),
             fm_sub.horizontalAdvance("本次运行 " + run_text),
         )
-        text_w = max(72.0 * s, min(170.0 * s, text_w))   # 文本宽度自适应（带上下限）
+        # 名称超出上限时靠省略号收敛（绘制时 elide），但两行秒级信息必须完整
+        # 显示，否则窗口不够长，最后的“秒”会被圆角矩形右端裁掉。
+        text_w = max(72.0 * s, min(170.0 * s, name_w), sub_w)
 
         rx = margin + d / 2.0            # 矩形左边界 = 容器中心（插入容器内）
         text_left = margin + d + inset   # 文本起点：容器右缘外
         rw = (text_left - rx) + text_w + pad
-        rw = round(rw / 8.0) * 8.0
+        rw = math.ceil(rw / 8.0) * 8.0   # 向上取整，保证文本区不被截短
 
         w = rx + rw + margin
         h = d + 2 * margin
         return s, d, rh, rx, rw, margin, int(round(w)), int(round(h))
 
     def _apply_geometry(self):
+        if self._collapsed:
+            t, l = self._collapse_metrics()
+            w, h = (t, l) if self._collapse_edge in ("left", "right") else (l, t)
+            self.setFixedSize(int(round(w)), int(round(h)))
+            return
         _, _, _, _, _, _, w, h = self._metrics()
         self.setFixedSize(w, h)
+
+    # ---- 收起：贴边薄梯形 ----
+    def _collapse_metrics(self):
+        s = self._scale
+        return 12.0 * s, 44.0 * s   # 厚度 t / 长度 L
+
+    def _collapsed_pos(self) -> QPoint:
+        """收起时的贴边位置（以展开位姿为基准，沿边居中）。"""
+        r = self._screen_available()
+        t, l = self._collapse_metrics()
+        base = self._expanded_pos
+        edge = self._collapse_edge
+        if edge == "left":
+            x = r.left()
+            y = base.y() + (self._expanded_h() - l) / 2.0
+        elif edge == "right":
+            x = r.right() - t + 1
+            y = base.y() + (self._expanded_h() - l) / 2.0
+        elif edge == "top":
+            x = base.x() + (self._expanded_w() - l) / 2.0
+            y = r.top()
+        else:  # bottom
+            x = base.x() + (self._expanded_w() - l) / 2.0
+            y = r.bottom() - t + 1
+        if edge in ("left", "right"):
+            y = min(max(y, r.top()), r.bottom() - l + 1)
+        else:
+            x = min(max(x, r.left()), r.right() - l + 1)
+        return QPoint(int(round(x)), int(round(y)))
+
+    def _expanded_w(self) -> int:
+        return self._metrics()[6]
+
+    def _expanded_h(self) -> int:
+        return self._metrics()[7]
+
+    def _arrow_dir(self) -> str:
+        """箭头方向 = 吸附方向的反向（指向屏幕内侧）。"""
+        return {"left": "right", "right": "left",
+                "top": "down", "bottom": "up"}.get(self._collapse_edge, "right")
+
+    def _collapse(self, edge: str):
+        if not edge:
+            return
+        if not self._collapsed:
+            self._expanded_pos = self.pos()
+        self._collapse_edge = edge
+        self._collapsed = True
+        self._hover_expanded = False
+        self._apply_geometry()
+        self.move(self._collapsed_pos())
+        self.update()
+
+    def _expand(self):
+        if not self._collapsed:
+            return
+        edge = self._collapse_edge
+        self._collapsed = False
+        self._hover_expanded = False
+        self._apply_geometry()
+        r = self._screen_available()
+        w, h = self.width(), self.height()
+        x, y = self._expanded_pos.x(), self._expanded_pos.y()
+        if edge == "left":
+            x = r.left()
+        elif edge == "right":
+            x = r.right() - w + 1
+        elif edge == "top":
+            y = r.top()
+        elif edge == "bottom":
+            y = r.bottom() - h + 1
+        self.move(x, y)
+        self._clamp_to_screen()
+        self._persist_pos()
+        self.update()
 
     def _apply_flags(self):
         was_visible = self.isVisible()
@@ -438,6 +551,7 @@ class FloatWindow(QWidget):
             self._watcher = None
         self._fg_timer.stop()
         self._fs_timer.stop()
+        self._hover_timer.stop()
         super().closeEvent(event)
 
     def _theme_colors(self):
@@ -467,6 +581,7 @@ class FloatWindow(QWidget):
         # 显示时启动前台轮询与全屏检测定时器，并立即夺顶
         if self._enabled:
             self._fg_timer.start()
+            self._hover_timer.start()
         if self._hide_on_fullscreen and self._enabled:
             self._fs_timer.start()
         super().showEvent(event)
@@ -478,6 +593,12 @@ class FloatWindow(QWidget):
         self._ensure_topmost()
 
     def paintEvent(self, event):
+        if self._collapsed:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            self._paint_collapsed(p)
+            p.end()
+            return
         s, d, rh, rx, rw, margin, w, h = self._metrics()
         colors = self._theme_colors()
         p = QPainter(self)
@@ -486,7 +607,7 @@ class FloatWindow(QWidget):
         cx = margin + d / 2.0
         cy = margin + d / 2.0
         ry = margin + (d - rh) / 2.0
-        pad = 10.0 * s
+        pad = _TEXT_RIGHT_PAD * s
         text_x = margin + d + 6.0 * s        # 文本起点：容器右缘外
         text_w = (rx + rw) - text_x - pad
 
@@ -497,7 +618,7 @@ class FloatWindow(QWidget):
 
         # 右侧圆角矩形：左端插入容器内，裁掉容器内部分（隐藏左圆角、消除缝隙）
         rect_path = QPainterPath()
-        rect_path.addRoundedRect(QRectF(rx, ry, rw, rh), 12 * s, 12 * s)
+        rect_path.addRoundedRect(QRectF(rx, ry, rw, rh), _RECT_CORNER * s, _RECT_CORNER * s)
         visible = rect_path.subtracted(container)
         p.fillPath(visible, colors["bg"])
         p.save()
@@ -577,7 +698,96 @@ class FloatWindow(QWidget):
                    Qt.AlignLeft | Qt.AlignVCenter, "本次运行 " + run_text)
         p.end()
 
+    def _paint_collapsed(self, p: QPainter):
+        """收起态：贴边薄梯形 + 指向屏幕内侧（与吸附相反）的箭头。"""
+        colors = self._theme_colors()
+        w = float(self.width())
+        h = float(self.height())
+        t, _ = self._collapse_metrics()
+        slant = min(t, min(w, h))   # 斜边内收量
+        edge = self._collapse_edge
+
+        path = QPainterPath()
+        if edge == "left":          # 长边在左（屏幕边），向右侧收窄
+            path.moveTo(0, 0)
+            path.lineTo(w, slant)
+            path.lineTo(w, h - slant)
+            path.lineTo(0, h)
+        elif edge == "right":
+            path.moveTo(w, 0)
+            path.lineTo(0, slant)
+            path.lineTo(0, h - slant)
+            path.lineTo(w, h)
+        elif edge == "top":
+            path.moveTo(0, 0)
+            path.lineTo(w, 0)
+            path.lineTo(w - slant, h)
+            path.lineTo(slant, h)
+        else:                       # bottom
+            path.moveTo(0, h)
+            path.lineTo(w, h)
+            path.lineTo(w - slant, 0)
+            path.lineTo(slant, 0)
+        path.closeSubpath()
+
+        p.setBrush(colors["bg"])
+        p.setPen(QPen(colors["border"], 1))
+        p.drawPath(path)
+
+        # 箭头（参考吸附反方向）
+        cx, cy = w / 2.0, h / 2.0
+        a = max(2.5, t * 0.38)
+        d = self._arrow_dir()
+        arrow = QPainterPath()
+        if d == "right":
+            arrow.moveTo(cx - a, cy - a)
+            arrow.lineTo(cx + a, cy)
+            arrow.lineTo(cx - a, cy + a)
+        elif d == "left":
+            arrow.moveTo(cx + a, cy - a)
+            arrow.lineTo(cx - a, cy)
+            arrow.lineTo(cx + a, cy + a)
+        elif d == "down":
+            arrow.moveTo(cx - a, cy - a)
+            arrow.lineTo(cx + a, cy - a)
+            arrow.lineTo(cx, cy + a)
+        else:                       # up
+            arrow.moveTo(cx - a, cy + a)
+            arrow.lineTo(cx + a, cy + a)
+            arrow.lineTo(cx, cy - a)
+        arrow.closeSubpath()
+        p.setBrush(colors["text"])
+        p.setPen(Qt.NoPen)
+        p.drawPath(arrow)
+
     # ---- 交互 ----
+    def enterEvent(self, event):
+        # 进入即展开（重入/误触发均为空操作，_expand 内部已判空）
+        if (self._collapsed and self._enabled and not self._pick_mode
+                and self._auto_collapse):
+            self._expand()
+            self._hover_expanded = True
+            self._ensure_topmost()
+
+    def _hover_update(self, pos: QPoint):
+        """按全局光标位置维护悬停展开/收起（由 _hover_timer 轮询驱动）。
+
+        不用 enter/leave：窗口缩放会触发系统鼠标跟踪重置而误发 leave，
+        导致“收起→标签回到光标下→展开→leave”的无限抖动。轮询基于光标
+        坐标，稳定且不依赖鼠标事件（点击穿透时同样有效）。
+        """
+        if not self._enabled or self._pick_mode or self._dragging or self._suppress_collapse:
+            return
+        if not self._auto_collapse or not self.isVisible():
+            return
+        inside = self.geometry().contains(pos)
+        if self._collapsed:
+            if inside:
+                self._expand()
+                self._hover_expanded = True
+        elif self._hover_expanded and not inside:
+            self._collapse(self._collapse_edge)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._dragging = True
@@ -605,15 +815,21 @@ class FloatWindow(QWidget):
         was_drag = self._moved
         self._dragging = False
         if was_drag:
-            if self._snap:
-                self._snap_to_edge()
-            self._clamp_to_screen()
-            self._persist_pos()
+            edge = self._snap_to_edge() if self._snap else ""
+            if edge and self._auto_collapse:
+                self._persist_pos()      # 记录展开位姿，供展开时回位
+                self._collapse(edge)
+            else:
+                self._hover_expanded = False   # 拖离边缘后不再因悬停离开而自动收起
+                self._clamp_to_screen()
+                self._persist_pos()
         else:
             self.activated.emit()
         event.accept()
 
     def _show_menu(self, global_pos):
+        if self._collapsed:
+            self._expand()
         menu = QMenu(self)
         act_open = menu.addAction("打开主窗口")
         menu.addSeparator()
@@ -626,11 +842,18 @@ class FloatWindow(QWidget):
         act_lock = menu.addAction("锁定位置")
         act_lock.setCheckable(True)
         act_lock.setChecked(self._locked)
+        act_auto = menu.addAction("吸附后自动收起")
+        act_auto.setCheckable(True)
+        act_auto.setChecked(self._auto_collapse)
         menu.addSeparator()
         act_settings = menu.addAction("悬浮窗设置...")
         act_hide = menu.addAction("隐藏悬浮窗")
 
-        chosen = menu.exec(global_pos)
+        self._suppress_collapse = True
+        try:
+            chosen = menu.exec(global_pos)
+        finally:
+            self._suppress_collapse = False
         if chosen is None:
             return
         s = Settings()
@@ -644,6 +867,9 @@ class FloatWindow(QWidget):
             self.apply_settings()
         elif chosen == act_lock:
             self._locked = act_lock.isChecked()
+        elif chosen == act_auto:
+            s.set("floatWindowAutoCollapse", act_auto.isChecked())
+            self.apply_settings()
         elif chosen == act_settings:
             self.request_settings.emit()
         elif chosen == act_hide:
@@ -673,19 +899,33 @@ class FloatWindow(QWidget):
         y = min(max(self.y(), r.top()), r.bottom() - self.height() + 1)
         self.move(x, y)
 
-    def _snap_to_edge(self):
+    def _snap_to_edge(self) -> str:
         r = self._screen_available()
         th = 24
         x, y = self.x(), self.y()
-        if x - r.left() <= th:
+        w, h = self.width(), self.height()
+        dist = {
+            "left": x - r.left(),
+            "right": r.right() - (x + w),
+            "top": y - r.top(),
+            "bottom": r.bottom() - (y + h),
+        }
+        cand = {e: d for e, d in dist.items() if d <= th}
+        if not cand:
+            return ""
+        # 角落同时命中时取更近的边；平局优先左右（窗口为横向）
+        order = {"left": 0, "right": 1, "top": 2, "bottom": 3}
+        edge = min(cand, key=lambda e: (cand[e], order[e]))
+        if edge == "left":
             x = r.left()
-        elif r.right() - (x + self.width()) <= th:
-            x = r.right() - self.width() + 1
-        if y - r.top() <= th:
+        elif edge == "right":
+            x = r.right() - w + 1
+        elif edge == "top":
             y = r.top()
-        elif r.bottom() - (y + self.height()) <= th:
-            y = r.bottom() - self.height() + 1
+        else:
+            y = r.bottom() - h + 1
         self.move(x, y)
+        return edge
 
     # ---- 可见性（全屏自动隐藏） ----
     def _update_visibility(self):

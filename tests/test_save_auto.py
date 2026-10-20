@@ -78,6 +78,15 @@ check("策略 本地改动->上传", r[0] and calls["upload"] == 1 and "已上�
 check("登录上传携带标识符与 server_id",
       _up["args"][3] == (getattr(entry, "identifier", None) or entry.name)
       and _up["kwargs"].get("server_id") == 10)
+check("登录上传复用绑定槽位（不新占槽）", _up["kwargs"].get("slot") == 1)
+
+# 绑定槽位已不存在 -> 重新自动选槽
+entry_slot_gone = E(id=4, server_id=10, name="G", local_path=d,
+                    local_fingerprint=fp, last_synced_version=3, server_slot=9)
+ss.list_slots = lambda *a, **k: (True, [dict(s) for s in slots_same])
+r = sa.sync_entry_on_login("t", entry_slot_gone)
+check("绑定槽位不存在时重新选槽",
+      r[0] and _up["kwargs"].get("slot") != 9)
 
 ss.list_slots = lambda *a, **k: (True, [dict(s) for s in slots_newer])
 r = sa.sync_entry_on_login("t", entry2)

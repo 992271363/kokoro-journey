@@ -31,6 +31,8 @@ class RowState:
     session_lifetime: int = -1
     running: bool = False
     focused: bool = False
+    # 最近一次写入动态列时的状态签名：每秒 tick 只重绘真正变化的行。
+    render_sig: tuple = None
 
 
 def should_offer_le_launch(launch_with_le: bool) -> bool:
@@ -172,6 +174,7 @@ class AppTableManager(QObject):
         self._group_names: Dict[int, str] = {}   # 分组 id -> 名称
         self._is_dark = False
         self._status_colors = dict(_LIGHT_STATUS_COLORS)
+        self._status_icon_cache: Dict[tuple, QIcon] = {}
         self._header = None
         self._editing_rename = False
         self._rename_row = -1
@@ -242,6 +245,8 @@ class AppTableManager(QObject):
         icon_sz = max(8, int(round(20 * factor)))
         icon_sz = min(icon_sz, row_h - 4)
         self.table.setIconSize(QSize(icon_sz, icon_sz))
+        self._status_icon_cache.clear()
+        self._adjust_icon_column_width()
 
         name_col = self.col_index("name")
         if name_col >= 0:
@@ -339,6 +344,7 @@ class AppTableManager(QObject):
 
         self._building_columns = False
         self._render_rows()
+        self._adjust_icon_column_width()
         if self.col_index("name") >= 0:
             self._adjust_name_column_width()
 
@@ -457,6 +463,10 @@ class AppTableManager(QObject):
 
     def _create_status_icon(self, color_hex: str) -> QIcon:
         canvas = max(self.table.iconSize().width(), 8)
+        key = (canvas, color_hex)
+        cached = self._status_icon_cache.get(key)
+        if cached is not None:
+            return cached
         dot = min(canvas, 24)
         pixmap = QPixmap(canvas, canvas)
         pixmap.fill(Qt.transparent)
@@ -468,7 +478,9 @@ class AppTableManager(QObject):
         y = (canvas - dot) // 2
         painter.drawEllipse(x, y, dot, dot)
         painter.end()
-        return QIcon(pixmap)
+        icon = QIcon(pixmap)
+        self._status_icon_cache[key] = icon
+        return icon
 
     def refresh(self, apps: List[AppInfo], skip_width_hint: bool = False, preserve_sort: bool = False):
         self._set_data(apps, preserve_sort=preserve_sort)
@@ -516,6 +528,8 @@ class AppTableManager(QObject):
                 item = self._render_cell(cid, st)
                 item.setData(EXE_PATH_ROLE, app.exe_path)
                 self.table.setItem(row, col, item)
+        for st in self._rows.values():
+            st.render_sig = self._row_signature(st)
 
     @staticmethod
     def _reset_row_status(st: RowState):
@@ -530,6 +544,7 @@ class AppTableManager(QObject):
         st.focused = False
         st.session_focus = _NOT_RUNNING
         st.session_lifetime = _NOT_RUNNING
+        st.render_sig = None
 
     @staticmethod
     def _live_total(st: RowState, kind: str) -> int:
@@ -678,6 +693,9 @@ class AppTableManager(QObject):
             row = self._row_index(st.app.exe_path)
         if row < 0:
             return
+        sig = self._row_signature(st)
+        if sig == st.render_sig:
+            return
         for cid in ("status", "session_focus", "session_lifetime",
                     "total_focus", "total_lifetime", "focus_ratio"):
             col = self.col_index(cid)
@@ -686,6 +704,12 @@ class AppTableManager(QObject):
             item = self._render_cell(cid, st)
             item.setData(EXE_PATH_ROLE, st.app.exe_path)
             self.table.setItem(row, col, item)
+        st.render_sig = sig
+
+    @staticmethod
+    def _row_signature(st: RowState) -> tuple:
+        return (st.status_value, st.status_text, st.session_focus,
+                st.session_lifetime, st.base_focus, st.base_lifetime, st.running)
 
     def update_status(self, status_data: dict):
         self.table.setUpdatesEnabled(False)
@@ -1049,6 +1073,20 @@ class AppTableManager(QObject):
 
     def cancel_sort_preserve(self):
         self._sort.unfreeze()
+
+    def _adjust_icon_column_width(self):
+        """让图标列宽随缩放后的图标大小自适应，避免图标被单元格横向裁切。
+
+        主题给 `QTableWidget::item` 设了 `padding: 6px 8px`（左右各 8px），
+        实测单元格可用内宽 ≈ 列宽 - 12；QIcon 不会放大，最多绘制到源图 32px。
+        100% 缩放时 20 + 14 = 34，与列默认宽度一致（外观零变化）。
+        """
+        icon_col = self.col_index("icon")
+        if icon_col < 0:
+            return
+        drawn = min(self.table.iconSize().width(), 32)
+        width = max(tc.COLUMNS["icon"].width, drawn + 14)
+        self.table.setColumnWidth(icon_col, width)
 
     def _adjust_name_column_width(self):
         name_col = self.col_index("name")

@@ -21,24 +21,65 @@ def check(name, cond):
 
 
 real_root = _common.REAL_LOCALAPPDATA
-if not real_root:
-    print("[SKIP] 无 LOCALAPPDATA，跳过迁移测试")
-    sys.exit(0)
 
-src = os.path.join(real_root, "Kokoro Journey")
-src_db = os.path.join(src, "data", "local_client.db")
-if not os.path.isdir(src) or not os.path.exists(src_db):
-    print(f"[SKIP] 未找到真实数据样本: {src_db}")
-    sys.exit(0)
 
-# 复制真实用户目录作为“旧数据”样本
+def make_legacy_db(path: str) -> None:
+    """构造一个“旧版结构”库：缺少迁移要补的列，用于无真实样本时仍能验证迁移。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript(
+        """
+        CREATE TABLE watched_applications (
+            id INTEGER PRIMARY KEY,
+            executable_path VARCHAR UNIQUE,
+            executable_name VARCHAR,
+            total_focus_time_seconds INTEGER DEFAULT 0,
+            total_lifetime_seconds INTEGER DEFAULT 0,
+            first_seen_at DATETIME,
+            last_start_at DATETIME
+        );
+        CREATE TABLE app_groups (
+            id INTEGER PRIMARY KEY,
+            name VARCHAR UNIQUE
+        );
+        CREATE TABLE save_games (
+            id INTEGER PRIMARY KEY,
+            name VARCHAR,
+            save_path VARCHAR
+        );
+        CREATE TABLE process_sessions (id INTEGER PRIMARY KEY);
+        CREATE TABLE focus_activities (id INTEGER PRIMARY KEY);
+        CREATE TABLE app_daily_usage (id INTEGER PRIMARY KEY);
+        INSERT INTO watched_applications (executable_path, executable_name)
+            VALUES ('c:/demo/demo.exe', 'demo.exe');
+        INSERT INTO app_groups (name) VALUES ('默认分组');
+        INSERT INTO save_games (name, save_path) VALUES ('demo', 'c:/demo/saves');
+        """
+    )
+    con.commit()
+    con.close()
+
+
+# 优先使用真实用户数据副本；没有则退回合成旧版库，绝不静默跳过。
+src = os.path.join(real_root, "Kokoro Journey") if real_root else ""
+src_db = os.path.join(src, "data", "local_client.db") if src else ""
+use_real = bool(src) and os.path.isdir(src) and os.path.exists(src_db)
+
 old_root = _common.tmpdir("kokoro_migration_")
 old_dir = os.path.join(old_root, "Kokoro Journey")
-try:
-    shutil.copytree(src, old_dir)
-except Exception as e:
-    print(f"[SKIP] 复制样本失败（程序可能正在运行并锁定数据库）: {e}")
-    sys.exit(0)
+old_data_dir = os.path.join(old_dir, "data")
+old_db = os.path.join(old_data_dir, "local_client.db")
+
+if use_real:
+    try:
+        shutil.copytree(src, old_dir)
+    except Exception as e:
+        print(f"[INFO] 复制真实样本失败，改用合成旧版库: {e}")
+        use_real = False
+
+if not use_real:
+    print(f"[INFO] 使用合成旧版库验证迁移: {old_db}")
+    make_legacy_db(old_db)
 
 # 指向样本：设置目录 + 数据目录（必须在导入应用层之前）
 os.environ["LOCALAPPDATA"] = old_root

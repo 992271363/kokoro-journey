@@ -90,6 +90,9 @@ def record_process_session(
     # 2. 计算本次会话的总时长和总焦点时长
     total_lifetime = round((end_time - start_time).total_seconds())
     total_focus_time = round(sum(iv["focus_duration_seconds"] for iv in focus_intervals))
+    # 防御异常时钟/重叠区间：焦点时长不得超过总时长，否则会触发
+    # ck_summary_focus_lte_lifetime，导致整段会话被丢进失败队列直至死信。
+    total_focus_time = max(0, min(total_focus_time, total_lifetime))
     if total_lifetime <= 1:
         print(f"[Tracking Service] 会话时长过短 ({total_lifetime}s)，已忽略。")
         return

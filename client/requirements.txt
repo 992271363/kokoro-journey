@@ -1,0 +1,11 @@
+# Kokoro Journey 客户端依赖（Windows）
+# 安装：pip install -r client/requirements.txt
+#
+# 版本按当前可用环境锁定；升级前请先跑 tests/run_tests.py。
+
+PySide6==6.10.1
+psutil==7.1.3
+pywin32==311
+python-dotenv==1.2.1
+requests==2.32.5
+SQLAlchemy==2.0.44

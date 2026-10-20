@@ -1,7 +1,7 @@
 """云存档自动化：登录时同步策略 + 关联进程匹配（存档位模型）。
 
 策略（非破坏性）：
-- 本地有改动、绑定槽位未变 -> 上传（自动选槽：最小空槽，否则覆盖最旧日期槽）
+- 本地有改动、绑定槽位未变 -> 上传到绑定槽位（无绑定/槽位不存在时才自动选槽）
 - 绑定槽位已更新、本地未改 -> 下载并应用（本地无改动可安全覆盖）
 - 本地与槽位都变化         -> 冲突，跳过，交由用户手动选择
 - 从未上传（无 server_id） -> 登录同步不处理，需用户手动上传
@@ -75,7 +75,13 @@ def sync_entry_on_login(token: str, entry) -> Tuple[bool, str]:
         return True, "无需处理"
 
     if status == ss.STATUS_LOCAL:
-        slot = ss.pick_auto_slot(slots)
+        # 已有绑定槽位就复用它，避免每次登录都占一个新槽位，导致云端
+        # 堆出多份陈旧版本；只有未绑定或槽位已不存在时才自动挑槽。
+        existing_slots = {s.get("slot") for s in slots}
+        if entry.server_slot is not None and entry.server_slot in existing_slots:
+            slot = entry.server_slot
+        else:
+            slot = ss.pick_auto_slot(slots)
         identifier = getattr(entry, "identifier", None) or entry.name
         ok, res = ss.upload_game(token, entry.local_path, entry.name, identifier,
                                  server_id=entry.server_id, slot=slot)

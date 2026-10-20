@@ -62,7 +62,8 @@ check("数据页控件", all(on_page(3, w) for w in (
     dlg._label_current, dlg._label_total)))
 check("悬浮窗页控件", all(on_page(4, w) for w in (
     dlg.check_float_enabled, dlg.check_float_on_top, dlg.check_float_through,
-    dlg.check_float_snap, dlg.check_float_hide_fs, dlg.check_float_hide_pick,
+    dlg.check_float_snap, dlg.check_float_collapse,
+    dlg.check_float_hide_fs, dlg.check_float_hide_pick,
     dlg.slider_float_scale, dlg.slider_float_opacity)))
 
 # --- 切页不丢已改值 ---

@@ -2,6 +2,7 @@ import os
 import json
 import psutil
 import datetime
+import threading
 import time
 import win32gui
 import win32process
@@ -17,46 +18,169 @@ _FAILED_QUEUE_DIR = get_data_dir()
 os.makedirs(_FAILED_QUEUE_DIR, exist_ok=True)
 _FAILED_QUEUE_PATH = os.path.join(_FAILED_QUEUE_DIR, "failed_sessions.json")
 _DEAD_QUEUE_PATH = os.path.join(_FAILED_QUEUE_DIR, "failed_sessions_dead.json")
+# 进行中会话的检查点：崩溃/断电后下次启动据此补录，避免整段会话丢失。
+_CHECKPOINT_PATH = os.path.join(_FAILED_QUEUE_DIR, "active_sessions_checkpoint.json")
+_CHECKPOINT_INTERVAL_TICKS = 30   # run() 每秒一个 tick，约 30s 落一次
+_CHECKPOINT_LOCK = threading.Lock()
 _MAX_RETRIES = 10
 
 
-def _load_failed_queue() -> List[dict]:
-    if not os.path.exists(_FAILED_QUEUE_PATH):
+def _atomic_write_json(path: str, data) -> None:
+    """先写临时文件再原子替换，避免崩溃/断电留下半截 JSON。"""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2, default=str)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _quarantine_corrupt(path: str, err: Exception) -> None:
+    """把损坏的队列文件改名保留，避免随后写入把旧数据彻底抹掉。"""
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    base, ext = os.path.splitext(path)
+    dest = f"{base}.corrupt-{stamp}{ext}"
+    try:
+        os.replace(path, dest)
+        print(f"[Failed Queue] 队列文件损坏，已备份到 {dest}: {err}")
+    except Exception as e:
+        print(f"[Failed Queue] 队列文件损坏且备份失败（保留原文件）: {e}")
+
+
+def _load_json_list(path: str) -> List[dict]:
+    if not os.path.exists(path):
         return []
     try:
-        with open(_FAILED_QUEUE_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            raise ValueError("队列根节点不是数组")
+        return data
+    except Exception as e:
+        _quarantine_corrupt(path, e)
         return []
+
+
+def _load_failed_queue() -> List[dict]:
+    return _load_json_list(_FAILED_QUEUE_PATH)
 
 
 def _save_failed_queue(queue: List[dict]) -> None:
     try:
-        with open(_FAILED_QUEUE_PATH, "w", encoding="utf-8") as f:
-            json.dump(queue, f, ensure_ascii=False, indent=2, default=str)
+        _atomic_write_json(_FAILED_QUEUE_PATH, queue)
     except Exception as e:
         print(f"[Failed Queue] 写入队列文件失败: {e}")
 
 
 def _load_dead_queue() -> List[dict]:
-    if not os.path.exists(_DEAD_QUEUE_PATH):
-        return []
-    try:
-        with open(_DEAD_QUEUE_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return []
+    return _load_json_list(_DEAD_QUEUE_PATH)
 
 
 def _save_dead_queue(queue: List[dict]) -> None:
     try:
-        with open(_DEAD_QUEUE_PATH, "w", encoding="utf-8") as f:
-            json.dump(queue, f, ensure_ascii=False, indent=2, default=str)
+        _atomic_write_json(_DEAD_QUEUE_PATH, queue)
     except Exception as e:
         print(f"[Failed Queue] 写入死信文件失败: {e}")
 
 
-def _archive_to_dead_letter(item: dict) -> None:
+def _remove_checkpoint() -> None:
+    try:
+        if os.path.exists(_CHECKPOINT_PATH):
+            os.remove(_CHECKPOINT_PATH)
+    except Exception:
+        pass
+
+
+def _as_datetime(value):
+    if isinstance(value, datetime.datetime):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            return datetime.datetime.fromisoformat(value)
+        except Exception:
+            return None
+    return None
+
+
+def _serialize_intervals(intervals) -> list:
+    out = []
+    for iv in intervals or []:
+        st = iv.get("focus_start_time")
+        en = iv.get("focus_end_time")
+        out.append({
+            "window_title": iv.get("window_title"),
+            "focus_start_time": st.isoformat() if isinstance(st, datetime.datetime) else st,
+            "focus_end_time": en.isoformat() if isinstance(en, datetime.datetime) else en,
+            "focus_duration_seconds": iv.get("focus_duration_seconds"),
+        })
+    return out
+
+
+def restore_crashed_sessions() -> int:
+    """把上次异常退出时留下的进行中会话补录进库，返回恢复条数。
+
+    正常退出时检查点会被删除，因此这里只会拿到真正的“崩溃残留”。
+    """
+    data = _load_json_list(_CHECKPOINT_PATH)
+    if not data:
+        _remove_checkpoint()
+        return 0
+
+    from db.database import SessionLocal
+    from core.tracker import record_process_session
+
+    restored = 0
+    for item in data:
+        try:
+            start = _as_datetime(item.get("start_time"))
+            end = _as_datetime(item.get("checkpoint_at"))
+            if not start or not end or end <= start:
+                continue
+
+            intervals = []
+            for iv in item.get("focus_intervals") or []:
+                st = _as_datetime(iv.get("focus_start_time"))
+                en = _as_datetime(iv.get("focus_end_time"))
+                dur = iv.get("focus_duration_seconds")
+                if st and en and dur and dur > 0:
+                    intervals.append({
+                        "window_title": iv.get("window_title"),
+                        "focus_start_time": st,
+                        "focus_end_time": en,
+                        "focus_duration_seconds": dur,
+                    })
+
+            # 检查点时仍在进行中的焦点区间：闭合到检查点时刻。
+            title = item.get("open_focus_title")
+            open_start = _as_datetime(item.get("open_focus_start"))
+            if title and open_start and end > open_start:
+                intervals.append({
+                    "window_title": title,
+                    "focus_start_time": open_start,
+                    "focus_end_time": end,
+                    "focus_duration_seconds": round((end - open_start).total_seconds()),
+                })
+
+            db = SessionLocal()
+            try:
+                record_process_session(
+                    db,
+                    item.get("executable_path", ""),
+                    item.get("executable_name", ""),
+                    start,
+                    end,
+                    intervals,
+                )
+                restored += 1
+            finally:
+                db.close()
+        except Exception as e:
+            print(f"[Checkpoint] 恢复会话失败: {e}")
+
+    _remove_checkpoint()
+    return restored
+
+
     dead = _load_dead_queue()
     dead.append(item)
     _save_dead_queue(dead)
@@ -252,10 +376,13 @@ class GlobalMonitorWorker(QObject):
         path_key = normalize_exe_path(exe_path)
         with QMutexLocker(self._mutex):
             self._target_apps.pop(path_key, None)
-            self._active_sessions.pop(path_key, None)
+            session = self._active_sessions.pop(path_key, None)
             stale_pids = [pid for pid, p in self._pid_to_path.items() if p == path_key]
             for pid in stale_pids:
                 del self._pid_to_path[pid]
+        # 取消监控一个正在运行的应用也要落库，不能静默丢弃已累计的使用时长。
+        if session is not None:
+            self._save_session(session)
 
     def stop(self):
         self._running = False
@@ -272,6 +399,8 @@ class GlobalMonitorWorker(QObject):
     def resume(self):
         with QMutexLocker(self._mutex):
             self._paused = False
+        # 恢复后重新起算 tick，避免把暂停时长算进专注。
+        self._last_focus_tick = None
 
     @property
     def is_paused(self):
@@ -279,12 +408,17 @@ class GlobalMonitorWorker(QObject):
 
     def run(self):
         print("[Global Monitor] 服务启动...")
+        tick = 0
         while self._running:
             try:
                 if not self._paused:
                     self._check_processes_lifecycle_nonblocking()
-                    self._check_focus_nonblocking(1.0)
+                    self._check_focus_nonblocking()
                 self._emit_status()
+
+                tick += 1
+                if tick % _CHECKPOINT_INTERVAL_TICKS == 0:
+                    self._write_checkpoint()
 
                 # 灵敏等待，每 0.1 秒检查一次是否停止，总共 1 秒
                 for _ in range(10):
@@ -315,14 +449,19 @@ class GlobalMonitorWorker(QObject):
         sessions_to_save = []
         with QMutexLocker(self._mutex):
             alive_paths = set()
+            alive_pids = set()
             for p_pid, p_path in proc_list:
                 p_path_key = normalize_exe_path(p_path)
+                alive_pids.add(p_pid)
                 if p_path_key in self._target_apps:
                     matched_path, matched_name = self._target_apps[p_path_key]
                     alive_paths.add(p_path_key)
                     self._pid_to_path[p_pid] = p_path_key
                     if p_path_key not in self._active_sessions:
                         self._active_sessions[p_path_key] = ActiveSession(matched_name, matched_path, datetime.datetime.now())
+            # 清理已退出进程的 pid→path 缓存，避免长时间运行时无限增长。
+            for pid in [p for p in self._pid_to_path if p not in alive_pids]:
+                del self._pid_to_path[pid]
             for path in list(self._active_sessions.keys()):
                 if path not in alive_paths:
                     sessions_to_save.append(self._active_sessions[path])
@@ -332,10 +471,24 @@ class GlobalMonitorWorker(QObject):
         for session in sessions_to_save:
             self._save_session(session)
 
-    def _check_focus_nonblocking(self, delta_seconds: float):
+    @staticmethod
+    def _tick_delta(last_tick, now_tick) -> float:
+        """单调时钟间隔：回拨不产生负值，睡眠唤醒的超长间隔钳制到 5s。"""
+        if last_tick is None:
+            return 1.0
+        return min(max(now_tick - last_tick, 0.0), 5.0)
+
+    def _check_focus_nonblocking(self, delta_seconds: float = None):
         if not self._running:
             return
         try:
+            # 用单调时钟计算实际间隔：避免系统时间回拨导致负数/跳变；
+            # 睡眠唤醒后的长间隔做上限钳制，避免一次性灌入大量专注时长。
+            now_tick = time.monotonic()
+            last_tick = getattr(self, "_last_focus_tick", None)
+            self._last_focus_tick = now_tick
+            if delta_seconds is None:
+                delta_seconds = self._tick_delta(last_tick, now_tick)
             # 锁外：检测用户是否暂离（无键鼠输入超过阈值）
             threshold = Settings().get("idleThresholdSeconds", 300)
             user_present = True
@@ -397,11 +550,44 @@ class GlobalMonitorWorker(QObject):
             session._current_focus_title = None
             session._current_focus_start = None
 
+    def _checkpoint_snapshot(self) -> list:
+        now = datetime.datetime.now()
+        with QMutexLocker(self._mutex):
+            return [
+                {
+                    "executable_path": s.exe_path,
+                    "executable_name": s.exe_name,
+                    "start_time": s.start_time.isoformat(),
+                    "focus_intervals": _serialize_intervals(s.focus_intervals),
+                    "open_focus_title": s._current_focus_title,
+                    "open_focus_start": (s._current_focus_start.isoformat()
+                                         if s._current_focus_start else None),
+                    "checkpoint_at": now.isoformat(),
+                }
+                for s in self._active_sessions.values()
+            ]
+
+    def _write_checkpoint(self) -> None:
+        try:
+            snap = self._checkpoint_snapshot()
+            with _CHECKPOINT_LOCK:
+                if snap:
+                    _atomic_write_json(_CHECKPOINT_PATH, snap)
+                else:
+                    _remove_checkpoint()
+        except Exception as e:
+            print(f"[Checkpoint] 写入检查点失败: {e}")
+
     def _save_session(self, session: ActiveSession):
         from db.database import SessionLocal
         from core.tracker import record_process_session
         end_time = datetime.datetime.now()
-        if (end_time - session.start_time).total_seconds() < 2: return
+        # 先结束仍在进行的焦点区间：否则最后一段专注（进程关闭/暂停/取消监控时）
+        # 不会进入 focus_intervals，会被 record_process_session 直接丢弃。
+        self._close_focus_interval(session, end_time)
+        if (end_time - session.start_time).total_seconds() < 2:
+            self._write_checkpoint()
+            return
         db = SessionLocal()
         try:
             record_process_session(db=db,
@@ -426,6 +612,8 @@ class GlobalMonitorWorker(QObject):
             print(f"[DB Save Error] {e} — 已入队稍后重试")
         finally:
             db.close()
+            # 已落库/入队的会话从检查点移除，避免重启后重复补录。
+            self._write_checkpoint()
 
     def _force_close_all(self):
         with QMutexLocker(self._mutex):
@@ -434,6 +622,7 @@ class GlobalMonitorWorker(QObject):
             self._pid_to_path.clear()
         for session in sessions:
             self._save_session(session)
+        _remove_checkpoint()
 
     def _emit_status(self):
         status_data = {}

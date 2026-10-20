@@ -126,6 +126,11 @@ def check_single_instance():
 
 
 if __name__ == "__main__":
+    # DPI 感知必须在创建 QApplication 之前设置，否则窗口/拾取覆盖层可能错缩放。
+    from util.dpi import enable_dpi_awareness
+
+    enable_dpi_awareness()
+
     # ========================================================
     # 第一步：检测程序是否已经启动
     #
@@ -231,6 +236,12 @@ if __name__ == "__main__":
     restored = restore_dead_letter_sessions()
     if restored:
         print(f"[Failed Queue] 已自动恢复 {restored} 条死信会话，将在后台重试。")
+
+    # 补录上次异常退出时仍在进行中的会话（崩溃检查点）。
+    from core.monitor import restore_crashed_sessions
+    crashed = restore_crashed_sessions()
+    if crashed:
+        print(f"[Checkpoint] 已补录 {crashed} 条崩溃前未结束的会话。")
 
     # ========================================================
     # 第五步：修复开机自启动路径

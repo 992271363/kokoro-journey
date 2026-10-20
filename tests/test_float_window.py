@@ -4,7 +4,7 @@ import _common  # noqa: F401
 import os
 import sys
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QPoint
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import QApplication
 
@@ -25,7 +25,7 @@ def check(name, cond):
 def reset_prefs():
     for key in ("floatWindowEnabled", "floatWindowAlwaysOnTop", "floatWindowClickThrough",
                 "floatWindowSnapToEdge", "floatWindowHideOnFullscreen", "floatWindowHideOnPick",
-                "floatWindowScale", "floatWindowOpacity", "floatWindowPos"):
+                "floatWindowAutoCollapse", "floatWindowScale", "floatWindowOpacity", "floatWindowPos"):
         Settings().set(key, None)
     Settings().set("floatWindowEnabled", True)
     Settings().set("floatWindowAlwaysOnTop", True)
@@ -33,6 +33,7 @@ def reset_prefs():
     Settings().set("floatWindowSnapToEdge", True)
     Settings().set("floatWindowHideOnFullscreen", False)   # 测试中不启动全屏定时器
     Settings().set("floatWindowHideOnPick", True)
+    Settings().set("floatWindowAutoCollapse", True)
     Settings().set("floatWindowScale", 100)
     Settings().set("floatWindowOpacity", 100)
 
@@ -168,10 +169,47 @@ _d, _rh, _rx, _mg = _m[1], _m[2], _m[3], _m[5]
 check("容器边长大于矩形高", _d > _rh)
 check("矩形左端插入容器内", _mg <= _rx < _mg + _d)
 
-# 超长名称不撑爆窗口（宽度被上限钳制）
+# 超长名称不撑爆窗口（宽度被上限钳制；+8px 为覆盖圆角的右侧留白）
 fw._resolve_name = lambda p: "很长的应用名称" * 10
 fw._poll_foreground()
-check("超长名称宽度被钳制", fw.width() <= 250 * _s)
+check("超长名称宽度被钳制", fw.width() <= 260 * _s)
+
+# ---- 圆角不裁字：右侧留白须覆盖矩形圆角半径，中文长时间末字“秒”不被裁 ----
+import ui.float_window as _fwmod
+from PySide6.QtGui import QFont, QFontMetrics
+
+
+def _paint_text_area():
+    _m = fw._metrics()
+    _s = _m[0]
+    _left = _m[5] + _m[1] + 6.0 * _s
+    _w = (_m[3] + _m[4]) - _left - _fwmod._TEXT_RIGHT_PAD * _s
+    return _s, _w
+
+
+def _longest_sub_natural(_s):
+    _sf = QFont(fw.font())
+    _sf.setPointSizeF(max(6.5, 9.0 * _s))
+    _fms = QFontMetrics(_sf)
+    return max(_fms.horizontalAdvance("本次焦点 " + fw._lines[1]),
+               _fms.horizontalAdvance("本次运行 " + fw._lines[2]))
+
+
+_s_rc = fw._metrics()[0]
+check("右侧留白覆盖圆角半径",
+      _fwmod._TEXT_RIGHT_PAD * _s_rc >= _fwmod._RECT_CORNER * _s_rc)
+
+Settings().set("timeFormat", "chinese")
+set_fg("c:/g/a.exe")
+fw.on_status({"c:/g/a.exe": {"name": "a.exe",
+                             "focus": 12 * 3600 + 34 * 60 + 56,
+                             "runtime_seconds": 12 * 3600 + 34 * 60 + 56,
+                             "is_focused": True}})
+check("中文长时间文本为 12小时34分56秒", fw._lines[2] == "12小时34分56秒")
+_ss, _avail = _paint_text_area()
+check("中文长时间：文本区容纳末字（含秒）", _avail >= _longest_sub_natural(_ss))
+Settings().set("timeFormat", "english")
+
 fw.hide()
 
 # ---- 内置图标：仅“无焦点”状态放大铺满圆且居中 ----
@@ -343,6 +381,84 @@ win32gui.GetWindowRect = _real_rect
 win32gui.EnumWindows = _real_enum
 win32api.MonitorFromWindow = _real_mfw
 win32api.GetMonitorInfo = _real_mi
+
+# ---- 吸附后自动收起（贴边薄梯形 + 悬停展开）----
+Settings().set("floatWindowAutoCollapse", True)
+fw._auto_collapse = True
+fw._always_on_top = False          # 避免启动真实置顶监听线程
+fw._locked = False
+fw.set_enabled(True)
+app.processEvents()
+check("轮询定时器随启用运行", fw._hover_timer.isActive())
+fw._hover_timer.stop()             # 关掉真实轮询，改为手动驱动，保证确定性
+fw._collapsed = False
+fw._apply_geometry()
+_s = fw._scale
+_t, _l = fw._collapse_metrics()
+check("收起厚度/长度随缩放", abs(_t - 12 * _s) < 1e-6 and abs(_l - 44 * _s) < 1e-6)
+
+fw._collapse_edge = "left"
+check("箭头：左边→向右（吸附反方向）", fw._arrow_dir() == "right")
+fw._collapse_edge = "right"
+check("箭头：右边→向左", fw._arrow_dir() == "left")
+fw._collapse_edge = "top"
+check("箭头：上边→向下", fw._arrow_dir() == "down")
+fw._collapse_edge = "bottom"
+check("箭头：下边→向上", fw._arrow_dir() == "up")
+
+# 吸附→收起：放到左缘附近
+_r = fw._screen_available()
+fw._expanded_pos = QPoint(_r.left() + 5, _r.top() + 200)
+fw.move(fw._expanded_pos)
+edge = fw._snap_to_edge()
+check("吸附返回左边缘", edge == "left")
+fw._collapse(edge)
+check("收起状态置位", fw._collapsed and fw._collapse_edge == "left")
+check("收起为薄梯形（宽<高）", fw.width() < fw.height())
+check("收起贴左缘", fw.x() == _r.left())
+_w_full, _h_full = fw._expanded_w(), fw._expanded_h()
+check("收起宽度=厚度", fw.width() == int(round(_t)))
+check("收起高度=长度", fw.height() == int(round(_l)))
+
+# 悬停（全局光标轮询驱动，不用 enter/leave）：光标在梯形内 → 展开
+_collapsed_rect = fw.geometry()
+fw._hover_update(_collapsed_rect.center())
+check("悬停展开回到全尺寸",
+      (not fw._collapsed) and fw.width() == _w_full and fw.height() == _h_full)
+check("悬停展开标记置位", fw._hover_expanded is True)
+check("展开后仍贴左缘", fw.x() == _r.left())
+
+# 光标仍在展开窗内 → 保持展开（不抖动）
+fw._hover_update(fw.geometry().center())
+check("光标在窗内保持展开", not fw._collapsed)
+
+# 光标移出展开窗 → 收起
+fw._hover_update(QPoint(_r.right() - 1, _r.bottom() - 1))
+check("移开后再次收起", fw._collapsed and fw.width() < fw.height())
+
+# 菜单/设置期间抑制收起
+fw._hover_update(_collapsed_rect.center())          # 先展开
+fw._suppress_collapse = True
+fw._hover_update(QPoint(_r.right() - 1, _r.bottom() - 1))
+check("抑制期间不收起", not fw._collapsed)
+fw._suppress_collapse = False
+
+# 关闭自动收起时，移出也不收起
+fw._auto_collapse = False
+fw._hover_update(QPoint(_r.right() - 1, _r.bottom() - 1))
+check("关闭自动收起时移出不收起", not fw._collapsed)
+fw._auto_collapse = True
+
+# 关闭自动收起：收起态立即展开，吸附不再收起
+Settings().set("floatWindowAutoCollapse", False)
+fw._collapsed = True
+fw._collapse_edge = "left"
+fw._apply_geometry()
+fw.apply_settings()
+check("关闭自动收起后立即展开", not fw._collapsed)
+check("关闭自动收设置已读取", fw._auto_collapse is False)
+fw.set_enabled(False)
+check("轮询定时器随禁用停止", not fw._hover_timer.isActive())
 
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)
