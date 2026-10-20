@@ -13,6 +13,29 @@ from db.models import (
 from util.path import get_data_dir, normalize_exe_path
 
 
+_BACKEND_UID_MAX_LEN = 64
+
+
+def _apply_imported_uid(db, app, raw_uid, stats) -> None:
+    """新应用尽量沿用 JSON 的 uid；非法或与本地冲突时保留自动生成值。"""
+    if not raw_uid:
+        return
+    uid = str(raw_uid).strip()
+    if not uid or len(uid) > _BACKEND_UID_MAX_LEN:
+        stats["uid_conflicts"] += 1
+        return
+    if uid == app.uid:
+        return
+    conflict = db.query(WatchedApplication.id).filter(
+        WatchedApplication.uid == uid,
+        WatchedApplication.id != app.id,
+    ).first()
+    if conflict:
+        stats["uid_conflicts"] += 1
+        return
+    app.uid = uid
+
+
 def _failed_sessions_path() -> str:
     return os.path.join(get_data_dir(), "failed_sessions.json")
 
@@ -357,6 +380,7 @@ def merge_import_json(filepath: str, dry_run: bool = False,
             "apps_updated": 0,
             "daily_upserted": 0,
             "sessions_added": 0,
+            "uid_conflicts": 0,
             "bak_path": bak or "",
         }
 
@@ -405,12 +429,11 @@ def merge_import_json(filepath: str, dry_run: bool = False,
             else:
                 app = add_or_get_watched_app(db, exe_path, exe_name)
                 stats["apps_added"] += 1
+                _apply_imported_uid(db, app, app_data.get("uid"), stats)
                 if progress_callback:
                     progress_callback(f"[ADD] {exe_name}")
 
-            # 应用完整字段（v2.0；旧格式缺省时用默认值；uid 仅在缺失时补）
-            if app_data.get("uid") and not app.uid:
-                app.uid = app_data["uid"]
+            # 应用完整字段（v2.0；旧格式缺省时用默认值；已存在应用不覆盖本机 uid）
             if app_data.get("launch_path"):
                 app.launch_path = app_data["launch_path"]
             app.is_watched = app_data.get("is_watched", True)

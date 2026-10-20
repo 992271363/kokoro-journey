@@ -18,16 +18,31 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: client/requirements.txt
+          cache-dependency-path: |
+            client/requirements.txt
+            client/requirements-dev.txt
 
       - name: Install client dependencies
-        run: pip install -r client/requirements.txt
+        run: |
+          pip install -r client/requirements.txt
+          pip install -r client/requirements-dev.txt
 
       - name: Run client tests
         env:
           QT_QPA_PLATFORM: offscreen
           KOKORO_TEST_TIMEOUT: "300"
+          KOKORO_COVERAGE: "1"
         run: python tests/run_tests.py
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-coverage
+          path: |
+            coverage-html/
+            coverage.xml
+          if-no-files-found: ignore
 
   backend:
     runs-on: ubuntu-latest

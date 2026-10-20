@@ -1,6 +1,7 @@
 """合并导入：校验/试运行不改库/新增与去重/日统计由会话重建。"""
 import _common  # noqa: F401
 
+import copy
 import datetime
 import json
 import os
@@ -55,10 +56,10 @@ def session_count():
         db.close()
 
 
-def fetch():
+def fetch(path=exe_path):
     db = SessionLocal()
     try:
-        app = db.query(WatchedApplication).filter_by(executable_path=exe_path).first()
+        app = db.query(WatchedApplication).filter_by(executable_path=path).first()
         if not app:
             return None
         summary = db.query(AppUsageSummary).filter_by(application_id=app.id).first()
@@ -133,13 +134,14 @@ check("试运行不生成备份", stats["bak_path"] == "")
 
 okk, stats = merge_import_json(path)
 check("正式导入成功", okk is True)
-check("正式导入统计", stats["apps_added"] == 1 and stats["apps_updated"] == 0)
+check("正式导入统计", stats["apps_added"] == 1 and stats["apps_updated"] == 0
+      and stats["uid_conflicts"] == 0)
 check("正式导入生成备份", bool(stats["bak_path"]) and os.path.exists(stats["bak_path"]))
 check("导入后只有 1 个会话/1 条焦点", session_count() == 1 and fetch()["activities"] == 1)
 
 data = fetch()
 app, summary = data["app"], data["summary"]
-check("应用字段写入", app.custom_name == "合并游戏" and bool(app.uid))
+check("应用字段写入", app.custom_name == "合并游戏" and app.uid == "uid-merge-1")
 check("布尔/路径字段写入",
       app.is_watched is False and app.launch_with_le is True
       and app.is_process_path_different is True)
@@ -168,6 +170,40 @@ check("重复导入更新而非新增",
 check("重复导入会话去重",
       stats["sessions_added"] == 0 and session_count() == 1)
 check("重复导入日统计仍为 2 行", stats["daily_upserted"] == 2)
+
+changed_uid = copy.deepcopy(payload)
+changed_uid["applications"][0]["uid"] = "uid-should-not-apply"
+okk, stats = merge_import_json(write_json("merge_changed_uid.json", changed_uid))
+check("已存在应用不覆盖本机 uid",
+      okk is True and fetch()["app"].uid == "uid-merge-1")
+
+other_path = normalize_exe_path(r"c:\test\merge\other.exe")
+conflict_payload = {
+    "applications": [{
+        "exe_name": "other.exe",
+        "uid": "uid-merge-1",
+        "executable_path": r"C:\Test\Merge\other.exe",
+    }],
+}
+okk, stats = merge_import_json(write_json("merge_uid_conflict.json", conflict_payload))
+other = fetch(other_path)["app"]
+check("uid 冲突时保留自动生成值且导入不中断",
+      okk is True and stats["uid_conflicts"] == 1
+      and other is not None and other.uid != "uid-merge-1" and bool(other.uid))
+
+third_path = normalize_exe_path(r"c:\test\merge\third.exe")
+long_uid_payload = {
+    "applications": [{
+        "exe_name": "third.exe",
+        "uid": "x" * 65,
+        "executable_path": r"C:\Test\Merge\third.exe",
+    }],
+}
+okk, stats = merge_import_json(write_json("merge_uid_too_long.json", long_uid_payload))
+third = fetch(third_path)["app"]
+check("超长 uid 回退且导入不中断",
+      okk is True and stats["uid_conflicts"] == 1
+      and third is not None and third.uid != "x" * 65 and bool(third.uid))
 
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

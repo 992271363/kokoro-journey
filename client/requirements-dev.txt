@@ -1,0 +1,5 @@
+# Kokoro Journey 客户端开发/CI 依赖（不随客户端发布）
+# 安装：pip install -r client/requirements-dev.txt
+#
+# coverage：测试覆盖率统计（tests/run_tests.py 的 KOKORO_COVERAGE=1 模式）。
+coverage==7.16.2

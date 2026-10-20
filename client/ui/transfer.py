@@ -439,6 +439,9 @@ class _ImportPanel(QWidget):
             f"更新应用: {result.get('apps_updated', 0)}",
             f"日统计记录: {result.get('daily_upserted', 0)}",
         ]
+        if result.get("uid_conflicts"):
+            msg_lines.append(
+                f"uid 冲突/非法已回退本机值: {result['uid_conflicts']}")
         if bak:
             msg_lines.append(f"\n备份: {os.path.basename(bak)}")
 
