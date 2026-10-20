@@ -24,6 +24,40 @@ from util import le
 from core.http_client import validate_proxy_address
 
 
+# “恢复默认设置”的单一来源：(控件属性名, 控件类型, 默认值)。
+# 新增设置项时只需在此登记，避免 UI 与重置逻辑各写一份默认值。
+_RESET_SPEC = [
+    ("combo_close_action", "index", 0),
+    ("check_autostart", "checked", False),
+    ("check_minimize_on_start", "checked", False),
+    ("check_sync_enabled", "checked", True),
+    ("spin_sync_interval", "value", 60),
+    ("check_idle_enabled", "checked", True),
+    ("spin_idle_threshold", "value", 5),
+    ("check_idle_tip", "checked", False),
+    ("check_hide_on_pick", "checked", True),
+    ("check_show_tray", "checked", True),
+    ("check_cloud_enabled", "checked", True),
+    ("check_cloud_sync_login", "checked", False),
+    ("check_cloud_auto_upload", "checked", False),
+    ("check_cloud_use_proxy", "checked", False),
+    ("proxy_address_edit", "text", ""),
+    ("le_dir_edit", "text", ""),
+    ("radio_dbl_launch", "checked", True),
+    ("radio_system", "checked", True),
+    ("radio_fmt_english", "checked", True),
+    ("check_float_enabled", "checked", True),
+    ("check_float_on_top", "checked", True),
+    ("check_float_through", "checked", False),
+    ("check_float_snap", "checked", True),
+    ("check_float_collapse", "checked", True),
+    ("check_float_hide_fs", "checked", True),
+    ("check_float_hide_pick", "checked", True),
+    ("slider_float_scale", "value", 100),
+    ("slider_float_opacity", "value", 100),
+]
+
+
 class StepSlider(QSlider):
     _SNAP = 5
 
@@ -957,37 +991,21 @@ class SettingsDialog(QDialog):
         if reply != QMessageBox.Yes:
             return
 
-        self.combo_close_action.setCurrentIndex(0)
-        if self.check_autostart.isEnabled():
-            self.check_autostart.setChecked(False)
-        self.check_minimize_on_start.setChecked(False)
-        self.check_sync_enabled.setChecked(True)
-        self.spin_sync_interval.setValue(60)
-        self.check_idle_enabled.setChecked(True)
-        self.spin_idle_threshold.setValue(5)
-        self.check_idle_tip.setChecked(False)
-        self.check_hide_on_pick.setChecked(True)
-        self.check_show_tray.setChecked(True)
-        self.check_cloud_enabled.setChecked(True)
-        self.check_cloud_sync_login.setChecked(False)
-        self.check_cloud_auto_upload.setChecked(False)
-        self.check_cloud_use_proxy.setChecked(False)
-        self.proxy_address_edit.setText("")
-        self.le_dir_edit.clear()
+        for attr, kind, value in _RESET_SPEC:
+            widget = getattr(self, attr, None)
+            if widget is None:
+                continue
+            if attr == "check_autostart" and not widget.isEnabled():
+                continue
+            if kind == "index":
+                widget.setCurrentIndex(value)
+            elif kind == "checked":
+                widget.setChecked(value)
+            elif kind == "value":
+                widget.setValue(value)
+            elif kind == "text":
+                widget.setText(value)
         self._reload_le_profiles()
-        self.radio_dbl_launch.setChecked(True)
-        self.radio_system.setChecked(True)
-        self.radio_fmt_english.setChecked(True)
-
-        self.check_float_enabled.setChecked(True)
-        self.check_float_on_top.setChecked(True)
-        self.check_float_through.setChecked(False)
-        self.check_float_snap.setChecked(True)
-        self.check_float_collapse.setChecked(True)
-        self.check_float_hide_fs.setChecked(True)
-        self.check_float_hide_pick.setChecked(True)
-        self.slider_float_scale.setValue(100)
-        self.slider_float_opacity.setValue(100)
 
         Settings().set("tableZoom", 100)
         mw = self.parent()
