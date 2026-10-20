@@ -27,7 +27,7 @@ from ui.transfer import DataTransferDialog
 from ui.widgets import StyledSizeGrip, ChineseMenuLineEdit
 from ui.picker import PickOverlay, PickButton
 from ui.float_window import FloatWindow
-from ui.theme import get_system_theme
+from ui.theme import is_dark_theme
 from ui import table_columns as tc
 from util.search import make_search_keywords, matches_search_keywords
 from util.shutdown import wait_for_thread
@@ -605,12 +605,7 @@ class Mywindow(QMainWindow):
             self.btn_ai.setVisible(show_secondary)
 
     def _is_dark_theme(self) -> bool:
-        mode = Settings().get("themeMode", "system")
-        if mode == "dark":
-            return True
-        if mode == "system":
-            return get_system_theme() == "dark"
-        return False
+        return is_dark_theme()
 
     @staticmethod
     def _make_arrow_icon(color: str) -> QIcon:
@@ -1069,13 +1064,7 @@ class Mywindow(QMainWindow):
 
     def _add_danger_menu_action(self, menu, text, slot):
         """在菜单中插入一个红色（危险）项。QSS 无法按单项着色，故内嵌扁平按钮。"""
-        mode = self._settings.get("themeMode", "system")
-        if mode == "dark":
-            is_dark = True
-        elif mode == "system":
-            is_dark = get_system_theme() == "dark"
-        else:
-            is_dark = False
+        is_dark = self._is_dark_theme()
         hover_bg = "#334155" if is_dark else "#eff6ff"
 
         btn = QPushButton(text)
@@ -1579,13 +1568,7 @@ class Mywindow(QMainWindow):
         print("[MainWindow] 退出登录完成, UI 已恢复")
 
     def _refresh_toolbar_icons(self):
-        mode = self._settings.get("themeMode", "system")
-        if mode == "dark":
-            is_dark = True
-        elif mode == "system":
-            is_dark = get_system_theme() == "dark"
-        else:
-            is_dark = False
+        is_dark = self._is_dark_theme()
 
         crosshair_color = "#6ee7b7" if is_dark else "#16a34a"
         gear_color = "#94a3b8" if is_dark else "#475569"

@@ -18,9 +18,8 @@ from PySide6.QtCharts import (
 )
 
 from core import analysis as an
-from util.config import Settings
 from util.format import format_seconds_to_text
-from ui.theme import get_system_theme
+from ui.theme import is_dark_theme
 
 WEEKDAY_NAMES = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
 RADAR_ORDER = ["专注度", "规律性", "时长", "集中度", "活跃度"]
@@ -47,13 +46,7 @@ _HEAT_DESC = "颜色越深表示专注越多"
 
 
 def _is_dark_theme() -> bool:
-    """与 window.py:_is_dark_theme 同逻辑：显式模式优先，否则跟随系统。"""
-    mode = Settings().get("themeMode", "system")
-    if mode == "dark":
-        return True
-    if mode == "light":
-        return False
-    return get_system_theme() == "dark"
+    return is_dark_theme()
 
 
 def heat_cap(matrix) -> int:

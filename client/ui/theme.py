@@ -19,10 +19,21 @@ def get_system_theme() -> str:
         return "light"
 
 
-def apply_theme(mode: str):
-    resolved = mode
+def resolve_theme_mode(mode: str = None) -> str:
+    """把 themeMode（light/dark/system）解析成实际生效的 light/dark。"""
+    if mode is None:
+        mode = Settings().get("themeMode", "system")
     if mode == "system":
-        resolved = get_system_theme()
+        return get_system_theme()
+    return mode
+
+
+def is_dark_theme(mode: str = None) -> bool:
+    return resolve_theme_mode(mode) == "dark"
+
+
+def apply_theme(mode: str):
+    resolved = resolve_theme_mode(mode)
 
     app = QApplication.instance()
     target = MODERN_DARK_QSS if resolved == "dark" else MODERN_LIGHT_QSS

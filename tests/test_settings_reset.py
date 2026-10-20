@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from ui.window import Mywindow
 from ui.settings import SettingsDialog
 from util.config import Settings
+from ui.theme import is_dark_theme, resolve_theme_mode
 
 _common.patch_heavy(Mywindow)
 _common.ensure_db()
@@ -76,6 +77,14 @@ check("themeMode -> system", s.get("themeMode") == "system")
 check("timeFormat -> english", s.get("timeFormat") == "english")
 check("tableZoom -> 100", s.get("tableZoom") == 100)
 check("dataDirectory 未被重置", s.get("dataDirectory") == CUSTOM_DIR)
+
+# P4-2：主题模式解析收敛到 ui.theme
+s.set("themeMode", "dark")
+check("is_dark_theme: 显式 dark", is_dark_theme() is True)
+s.set("themeMode", "light")
+check("is_dark_theme: 显式 light", is_dark_theme() is False)
+check("resolve_theme_mode 显式覆盖", resolve_theme_mode("dark") == "dark")
+s.set("themeMode", "system")
 
 dlg.deleteLater()
 win.deleteLater()

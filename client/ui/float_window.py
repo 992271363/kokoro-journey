@@ -31,6 +31,7 @@ from util.icon import get_exe_icon
 from util.path import normalize_exe_path
 from util.winevent import (EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
                            WinEventWatcher, is_foreign_fullscreen_topmost)
+from ui.theme import is_dark_theme
 
 
 _STATE_COLORS = {
@@ -555,14 +556,7 @@ class FloatWindow(QWidget):
         super().closeEvent(event)
 
     def _theme_colors(self):
-        mode = Settings().get("themeMode", "system")
-        if mode == "dark":
-            is_dark = True
-        elif mode == "light":
-            is_dark = False
-        else:
-            from ui.theme import get_system_theme
-            is_dark = get_system_theme() == "dark"
+        is_dark = is_dark_theme()
         if is_dark:
             return {
                 "bg": QColor(30, 41, 59, 235),
