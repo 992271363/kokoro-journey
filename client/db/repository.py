@@ -13,7 +13,7 @@ from db.models import (
     SaveGame
 )
 from core.tracker import add_or_get_watched_app
-from util.path import normalize_exe_path
+from util.path import app_paths_exist, normalize_exe_path
 from util.format import never_text
 
 # 哨兵：区分「未提供」与「显式设为 None（清空）」
@@ -29,8 +29,10 @@ class AppInfo:
     total_lifetime_seconds: int
     last_start_at: str
     first_seen_at: str
+    added_at: str = ""
     last_start_at_ts: float = 0
     first_seen_at_ts: float = 0
+    added_at_ts: float = 0
     is_watched: bool = True
     is_path_exist: bool = True
     launch_with_le: bool = False
@@ -76,6 +78,7 @@ class AppRepository:
             for app in apps:
                 group_ids = [g.id for g in app.groups]
                 color_tags = [t.color for t in app.color_tags]
+                added_dt = app.created_at or (app.summary.first_seen_at if app.summary else None)
                 result.append(AppInfo(
                     exe_path=app.executable_path,
                     launch_path=app.launch_path or app.executable_path,
@@ -84,10 +87,12 @@ class AppRepository:
                     total_lifetime_seconds=app.summary.total_lifetime_seconds if app.summary else 0,
                     last_start_at=app.summary.last_seen_start_at.strftime("%Y/%m/%d %H:%M") if app.summary and app.summary.last_seen_start_at else never_text(),
                     first_seen_at=app.summary.first_seen_at.strftime("%Y/%m/%d %H:%M") if app.summary and app.summary.first_seen_at else never_text(),
+                    added_at=added_dt.strftime("%Y/%m/%d %H:%M") if added_dt else never_text(),
                     last_start_at_ts=app.summary.last_seen_start_at.timestamp() if app.summary and app.summary.last_seen_start_at else 0,
                     first_seen_at_ts=app.summary.first_seen_at.timestamp() if app.summary and app.summary.first_seen_at else 0,
+                    added_at_ts=added_dt.timestamp() if added_dt else 0,
                     is_watched=app.is_watched,
-                    is_path_exist=app.is_path_exist,
+                    is_path_exist=app_paths_exist(app.executable_path, app.launch_path),
                     launch_with_le=bool(app.launch_with_le),
                     custom_name=app.custom_name,
                     last_ended_at=(app.summary.last_seen_end_at.strftime("%Y/%m/%d %H:%M")
@@ -328,6 +333,7 @@ class AppRepository:
             if not app:
                 return False
             app.launch_path = launch_path
+            app.is_path_exist = app_paths_exist(app.executable_path, launch_path)
             db.commit()
             return True
         except Exception:
@@ -463,6 +469,7 @@ class AppRepository:
             app.executable_path = new_path
             # EXE 名随追踪路径刷新（用户自定义名称 custom_name 不受影响）
             app.executable_name = os.path.splitext(os.path.basename(new_path))[0]
+            app.is_path_exist = app_paths_exist(new_path, app.launch_path)
             db.commit()
             _refresh_failed_queues(old_path, new_path)
             return True, ""

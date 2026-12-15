@@ -46,6 +46,7 @@ coverage-html/
 .cache
 nosetests.xml
 coverage.xml
+coverage.json
 *.cover
 *.py.cover
 .hypothesis/
@@ -267,3 +268,8 @@ backend/uploads/
 
 # 本地规划/笔记（不上传）
 /notes/
+
+# 本地构建缓存、隔离环境与最终 dist 的临时目录
+/.build/
+/client/.dist-staging/
+/client/.dist-old/

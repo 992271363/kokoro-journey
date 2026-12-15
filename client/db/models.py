@@ -1,3 +1,4 @@
+import datetime
 import uuid
 
 from sqlalchemy import (
@@ -32,6 +33,7 @@ class WatchedApplication(Base):
 
     executable_name = Column(String, nullable=False)
     executable_path = Column(String, nullable=False, unique=True, index=True)
+    created_at = Column(DateTime, nullable=True, default=datetime.datetime.now)
 
     # 用户自定义名称；为 NULL 表示“未设置”，列表显示时回退到 executable_name
     custom_name = Column(String, nullable=True)
@@ -196,6 +198,10 @@ class ProcessSession(Base):
     __tablename__ = "process_sessions"
 
     id = Column(Integer, primary_key=True)
+
+    session_uid = Column(String, nullable=False, unique=True, index=True,
+                         default=generate_uid)
+    origin_device_id = Column(String, nullable=True, index=True)
 
     summary_id = Column(
         Integer,
@@ -383,3 +389,12 @@ class SaveGame(Base):
 
     def __repr__(self):
         return f"<SaveGame(id={self.id}, name='{self.name}', server_id={self.server_id})>"
+
+
+class SyncState(Base):
+    __tablename__ = "sync_state"
+
+    key = Column(String, primary_key=True)
+    value = Column(String, nullable=True)
+    updated_at = Column(DateTime, nullable=True, default=datetime.datetime.now,
+                        onupdate=datetime.datetime.now)

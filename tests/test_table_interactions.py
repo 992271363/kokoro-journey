@@ -5,7 +5,8 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QTableWidget
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLineEdit, QTableWidget
 
 from db.repository import AppInfo
 from db.database import SessionLocal
@@ -46,6 +47,9 @@ manager = AppTableManager(table, None, settings)
 
 apps = [make_app(r"c:\games\a.exe", with_le=False), make_app(r"c:\games\b.exe", with_le=True)]
 manager.refresh(apps)
+table.resize(720, 300)
+table.show()
+QTest.qWait(50)
 settings.set("tableDoubleClickAction", "launch")
 
 events = []
@@ -61,15 +65,26 @@ def dbl(row: int):
     manager._on_double_clicked(model.index(row, name_col))
 
 
-# 默认：双击 = 启动游戏
+def dbl_real(row: int):
+    events.clear()
+    rect = table.visualItemRect(table.item(row, name_col))
+    pos = rect.center()
+    vp = table.viewport()
+    QTest.mousePress(vp, Qt.LeftButton, Qt.NoModifier, pos)
+    QTest.mouseDClick(vp, Qt.LeftButton, Qt.NoModifier, pos)
+    QTest.mouseRelease(vp, Qt.LeftButton, Qt.NoModifier, pos)
+    QTest.qWait(30)
+
+
+# 默认：双击 = 启动游戏（真实鼠标双击）
 settings.set("tableDoubleClickAction", "launch")
-dbl(0)
-check("默认双击 → 启动", events == [("launch", r"c:\games\a.exe", False)])
+dbl_real(0)
+check("真实双击 → 启动", events == [("launch", r"c:\games\a.exe", False)])
 
 # 设置为查看详情
 settings.set("tableDoubleClickAction", "detail")
-dbl(1)
-check("切到详情 → 打开详情", events == [("detail", r"c:\games\b.exe")])
+dbl_real(1)
+check("真实双击切详情 → 打开详情", events == [("detail", r"c:\games\b.exe")])
 
 # 重命名进行中：双击不触发
 settings.set("tableDoubleClickAction", "launch")
@@ -93,6 +108,21 @@ check("空行不触发", events == [])
 check("未勾选 LE → 提供一次性入口", should_offer_le_launch(False) is True)
 check("已勾选 LE → 不提供一次性入口", should_offer_le_launch(True) is False)
 check("按路径取到应用信息", manager._app_for_path(r"c:\games\b.exe").launch_with_le is True)
+
+# 真实 F2：进入内联重命名，Esc 取消
+table.setCurrentCell(0, name_col)
+table.setFocus()
+QTest.keyClick(table, Qt.Key_F2)
+QTest.qWait(50)
+check("F2 进入重命名", manager._editing_rename is True)
+editor = manager._rename_editor_widget
+check("F2 创建行内编辑器", isinstance(editor, QLineEdit))
+if isinstance(editor, QLineEdit):
+    QTest.keyClick(editor, Qt.Key_Escape)
+    QTest.qWait(50)
+    check("Esc 取消重命名", manager._editing_rename is False)
+else:
+    ok = False
 
 # P2-1：状态未变化的行不重绘；图标按颜色/尺寸缓存
 rendered = []

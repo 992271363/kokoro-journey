@@ -205,5 +205,80 @@ check("超长 uid 回退且导入不中断",
       okk is True and stats["uid_conflicts"] == 1
       and third is not None and third.uid != "x" * 65 and bool(third.uid))
 
+# ---- 合并导入失败时必须整体回滚，不能留下部分应用/会话 ----
+atomic_a = normalize_exe_path(r"c:\test\merge\atomic_a.exe")
+atomic_b = normalize_exe_path(r"c:\test\merge\atomic_b.exe")
+atomic_payload = {
+    "applications": [
+        {
+            "exe_name": "atomic_a.exe",
+            "uid": "uid-atomic-a",
+            "executable_path": r"C:\Test\Merge\atomic_a.exe",
+            "sessions": [{
+                "start_time": "2026-01-01T10:00:00",
+                "end_time": "2026-01-01T11:00:00",
+                "lifetime_hours": 1.0,
+                "focus_hours": 0.5,
+                "window_activities": [],
+            }],
+        },
+        {
+            "exe_name": "atomic_b.exe",
+            "uid": "uid-atomic-b",
+            "executable_path": r"C:\Test\Merge\atomic_b.exe",
+            "sessions": [{"start_time": "not-a-date"}],
+        },
+    ],
+}
+okk, stats = merge_import_json(write_json("merge_atomic_fail.json", atomic_payload))
+check("导入中途失败返回错误", okk is False and "error" in stats)
+check("导入中途失败不留下第一个应用", fetch(atomic_a) is None)
+check("导入中途失败不留下第二个应用", fetch(atomic_b) is None)
+
+# 已存在应用先被更新，随后失败：汇总也必须回到导入前
+before_guard = fetch()
+atomic_c = normalize_exe_path(r"c:\test\merge\atomic_c.exe")
+guard_payload = {
+    "applications": [
+        {
+            "exe_name": "merge.exe",
+            "uid": "uid-merge-1",
+            "executable_path": r"C:\Test\Merge\merge.exe",
+            "total_focus_hours": 99,
+            "total_lifetime_hours": 99,
+            "sessions": [],
+        },
+        {
+            "exe_name": "atomic_c.exe",
+            "uid": "uid-atomic-c",
+            "executable_path": r"C:\Test\Merge\atomic_c.exe",
+            "sessions": [{"start_time": "not-a-date"}],
+        },
+    ],
+}
+okk, stats = merge_import_json(write_json("merge_atomic_guard.json", guard_payload))
+after_guard = fetch()
+check("导入中途失败不修改已有汇总",
+      okk is False
+      and after_guard["summary"].total_focus_time_seconds
+      == before_guard["summary"].total_focus_time_seconds
+      and after_guard["summary"].total_lifetime_seconds
+      == before_guard["summary"].total_lifetime_seconds)
+check("导入中途失败不留下新增应用", fetch(atomic_c) is None)
+
+# commit=False 只 flush；调用方 rollback 后不得持久化
+from core.tracker import add_or_get_watched_app  # noqa: E402
+
+deferred_path = normalize_exe_path(r"c:\test\merge\deferred.exe")
+db = SessionLocal()
+try:
+    deferred_app = add_or_get_watched_app(
+        db, deferred_path, "deferred.exe", commit=False)
+    check("commit=False 后应用在会话内可见", deferred_app.id is not None)
+    db.rollback()
+finally:
+    db.close()
+check("commit=False 后 rollback 不持久化", fetch(deferred_path) is None)
+
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

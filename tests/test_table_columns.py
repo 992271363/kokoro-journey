@@ -32,7 +32,8 @@ def check(name, cond):
 
 def reset_column_prefs():
     for key in (tc.SETTING_ORDER, tc.SETTING_VISIBLE, tc.SETTING_SORT_ID,
-                tc.SETTING_SORT_ORDER, tc.SETTING_MIGRATED):
+                tc.SETTING_SORT_ORDER, tc.SETTING_MIGRATED,
+                tc.SETTING_ADDED_DATE_MIGRATED):
         settings.set(key, None)
     settings.set(tc.SETTING_ORDER, list(tc.DEFAULT_ORDER))
     settings.set(tc.SETTING_VISIBLE, list(tc.DEFAULT_VISIBLE))
@@ -60,10 +61,10 @@ def new_manager() -> AppTableManager:
 # ---------------- 列定义 ----------------
 ids = [c.id for c in tc.COLUMN_LIST]
 check("列 ID 唯一", len(ids) == len(set(ids)))
-check("默认可见 = 原来的 9 列",
+check("默认可见 = 精简后的 8 列",
       tc.DEFAULT_VISIBLE == ["status", "icon", "name", "session_focus",
-                             "session_lifetime", "last_started_at", "first_seen_at",
-                             "total_focus", "total_lifetime"])
+                             "session_lifetime", "last_started_at",
+                             "added_date", "total_focus"])
 check("旧列号映射（2 → name、7 → total_focus）",
       tc.LEGACY_INDEX_TO_ID[2] == "name" and tc.LEGACY_INDEX_TO_ID[7] == "total_focus")
 check("预留列已登记且默认隐藏",
@@ -103,6 +104,16 @@ settings.set("tableSortColumn", 3)
 tc.migrate_legacy_prefs(settings)
 check("迁移只做一次（旧键不再影响）", settings.get(tc.SETTING_SORT_ID) == "total_focus")
 
+# 老用户自定义可见列时，新列只补一次
+reset_column_prefs()
+settings.set(tc.SETTING_VISIBLE, ["status", "icon", "name"])
+settings.set(tc.SETTING_ADDED_DATE_MIGRATED, None)
+tc.migrate_added_date_visible(settings)
+check("添加日期列补进老用户可见列", "added_date" in settings.get(tc.SETTING_VISIBLE))
+settings.set(tc.SETTING_VISIBLE, ["status"])
+tc.migrate_added_date_visible(settings)
+check("添加日期列只补一次", settings.get(tc.SETTING_VISIBLE) == ["status"])
+
 # ---------------- 管理器：按 ID 渲染 / 更新 ----------------
 manager = new_manager()
 a = make_app("alpha", focus=100, life=200)
@@ -114,7 +125,8 @@ check("按 ID 取列号", manager.col_index("name") >= 0
 
 manager.set_column_visible("icon", False)
 check("隐藏图标列后名称列左移",
-      manager.col_index("name") == 1 and manager.table.columnCount() == 8)
+      manager.col_index("name") == 1
+      and manager.table.columnCount() == len(tc.DEFAULT_VISIBLE) - 1)
 check("表格标题与可见 ID 一致",
       [manager.table.horizontalHeaderItem(c).text() for c in range(manager.table.columnCount())]
       == [tc.COLUMNS[c].header_text() for c in manager.visible_ids])
@@ -253,6 +265,7 @@ def _live_write_mismatches(sort_cid: str) -> int:
     mgr = new_manager()
     pool = [make_app("q" + str(i), focus=100 * (i + 1), life=200 * (i + 1)) for i in range(8)]
     mgr.refresh(pool)
+    mgr.set_column_visible("total_lifetime", True)
     mgr.sort_by_id(sort_cid, Qt.DescendingOrder)
     tfc = mgr.col_index("total_focus")
     tlc = mgr.col_index("total_lifetime")

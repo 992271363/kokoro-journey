@@ -23,6 +23,26 @@ _CHECKPOINT_PATH = os.path.join(_FAILED_QUEUE_DIR, "active_sessions_checkpoint.j
 _CHECKPOINT_INTERVAL_TICKS = 30   # run() 每秒一个 tick，约 30s 落一次
 _CHECKPOINT_LOCK = threading.Lock()
 _MAX_RETRIES = 10
+_RETRY_BASE_DELAY_SECONDS = 30
+_RETRY_MAX_DELAY_SECONDS = 6 * 60 * 60
+
+
+def _now() -> datetime.datetime:
+    return datetime.datetime.now()
+
+
+def _retry_delay_seconds(retry_count: int) -> int:
+    exponent = max(1, int(retry_count)) - 1
+    return min(_RETRY_BASE_DELAY_SECONDS * (2 ** exponent),
+               _RETRY_MAX_DELAY_SECONDS)
+
+
+def _session_key(item: dict) -> tuple:
+    return (
+        normalize_exe_path(str(item.get("executable_path", ""))),
+        str(item.get("start_time", "")),
+        str(item.get("end_time", "")),
+    )
 
 
 def _atomic_write_json(path: str, data) -> None:
@@ -65,22 +85,26 @@ def _load_failed_queue() -> List[dict]:
     return _load_json_list(_FAILED_QUEUE_PATH)
 
 
-def _save_failed_queue(queue: List[dict]) -> None:
+def _save_failed_queue(queue: List[dict]) -> bool:
     try:
         _atomic_write_json(_FAILED_QUEUE_PATH, queue)
+        return True
     except Exception as e:
         print(f"[Failed Queue] 写入队列文件失败: {e}")
+        return False
 
 
 def _load_dead_queue() -> List[dict]:
     return _load_json_list(_DEAD_QUEUE_PATH)
 
 
-def _save_dead_queue(queue: List[dict]) -> None:
+def _save_dead_queue(queue: List[dict]) -> bool:
     try:
         _atomic_write_json(_DEAD_QUEUE_PATH, queue)
+        return True
     except Exception as e:
         print(f"[Failed Queue] 写入死信文件失败: {e}")
+        return False
 
 
 def _remove_checkpoint() -> None:
@@ -130,14 +154,19 @@ def restore_crashed_sessions() -> int:
     from core.tracker import record_process_session
 
     restored = 0
+    unhandled = []
     for item in data:
+        start = None
+        end = None
+        intervals = []
         try:
             start = _as_datetime(item.get("start_time"))
             end = _as_datetime(item.get("checkpoint_at"))
             if not start or not end or end <= start:
+                if not _archive_to_dead_letter(item):
+                    unhandled.append(item)
                 continue
 
-            intervals = []
             for iv in item.get("focus_intervals") or []:
                 st = _as_datetime(iv.get("focus_start_time"))
                 en = _as_datetime(iv.get("focus_end_time"))
@@ -161,8 +190,9 @@ def restore_crashed_sessions() -> int:
                     "focus_duration_seconds": round((end - open_start).total_seconds()),
                 })
 
-            db = SessionLocal()
+            db = None
             try:
+                db = SessionLocal()
                 record_process_session(
                     db,
                     item.get("executable_path", ""),
@@ -172,19 +202,61 @@ def restore_crashed_sessions() -> int:
                     intervals,
                 )
                 restored += 1
+            except Exception as e:
+                print(f"[Checkpoint] restore failed, queueing: {e}")
+                if not _enqueue_failed_session(
+                    item.get("executable_path", ""),
+                    item.get("executable_name", ""),
+                    start,
+                    end,
+                    intervals,
+                    str(e),
+                ):
+                    unhandled.append(item)
             finally:
-                db.close()
+                if db is not None:
+                    db.close()
         except Exception as e:
             print(f"[Checkpoint] 恢复会话失败: {e}")
+            try:
+                queued = False
+                if start and end and end > start:
+                    queued = _enqueue_failed_session(
+                        item.get("executable_path", ""),
+                        item.get("executable_name", ""),
+                        start,
+                        end,
+                        intervals,
+                        str(e),
+                    )
+                if not queued and not _archive_to_dead_letter(item):
+                    unhandled.append(item)
+            except Exception as persist_error:
+                print(f"[Checkpoint] 失败会话仍无法持久化: {persist_error}")
+                unhandled.append(item)
 
-    _remove_checkpoint()
+    if unhandled:
+        try:
+            with _CHECKPOINT_LOCK:
+                _atomic_write_json(_CHECKPOINT_PATH, unhandled)
+        except Exception as e:
+            print(f"[Checkpoint] failed to keep unhandled sessions: {e}")
+    else:
+        _remove_checkpoint()
     return restored
 
 
+def _archive_to_dead_letter(item: dict) -> bool:
     dead = _load_dead_queue()
+    key = _session_key(item)
+    if any(_session_key(existing) == key for existing in dead):
+        return True
     dead.append(item)
-    _save_dead_queue(dead)
+    if not _save_dead_queue(dead):
+        return False
     print(f"[Failed Queue] 会话已归档到冷存储，当前死信数量: {len(dead)}")
+
+    return True
 
 
 def _enqueue_failed_session(
@@ -194,20 +266,27 @@ def _enqueue_failed_session(
     end_time: datetime.datetime,
     focus_intervals: list,
     error: str,
-) -> None:
+) -> bool:
+    now = _now()
     queue = _load_failed_queue()
     queue.append({
         "executable_path": exe_path,
         "executable_name": exe_name,
         "start_time": start_time.isoformat(),
         "end_time": end_time.isoformat(),
-        "focus_intervals": focus_intervals,
+        "focus_intervals": _serialize_intervals(focus_intervals),
         "retry_count": 0,
         "last_error": str(error),
-        "failed_at": datetime.datetime.now().isoformat(),
+        "failed_at": now.isoformat(),
+        "next_retry_at": (now + datetime.timedelta(
+            seconds=_retry_delay_seconds(0))).isoformat(),
     })
-    _save_failed_queue(queue)
+    if not _save_failed_queue(queue):
+        print("[Failed Queue] queue write failed; session was not persisted")
+        return False
     print(f"[Failed Queue] 会话已入队，当前队列长度: {len(queue)}")
+
+    return True
 
 
 def retry_failed_sessions() -> tuple[int, int]:
@@ -225,16 +304,24 @@ def retry_failed_sessions() -> tuple[int, int]:
     success_count = 0
     remaining = []
 
+    now = _now()
     for item in queue:
         if item.get("retry_count", 0) >= _MAX_RETRIES:
             print(f"[Failed Queue] 会话达到最大重试次数，归档到冷存储: {item['executable_name']}")
-            _archive_to_dead_letter(item)
+            if not _archive_to_dead_letter(item):
+                remaining.append(item)
+            continue
+
+        next_retry = _as_datetime(item.get("next_retry_at"))
+        if next_retry and next_retry > now:
+            remaining.append(item)
             continue
 
         item["retry_count"] = item.get("retry_count", 0) + 1
 
-        db = SessionLocal()
+        db = None
         try:
+            db = SessionLocal()
             focus_intervals = item.get("focus_intervals")
             if focus_intervals is None:
                 # 兼容旧格式：focus_details 字典 {标题: 秒数}，无起止时间
@@ -245,9 +332,13 @@ def retry_failed_sessions() -> tuple[int, int]:
                 ]
             else:
                 # 新格式：把序列化的 ISO 字符串转回 datetime
+                converted = []
                 for iv in focus_intervals:
-                    iv["focus_start_time"] = datetime.datetime.fromisoformat(iv["focus_start_time"]) if iv.get("focus_start_time") else None
-                    iv["focus_end_time"] = datetime.datetime.fromisoformat(iv["focus_end_time"]) if iv.get("focus_end_time") else None
+                    cv = dict(iv)
+                    cv["focus_start_time"] = datetime.datetime.fromisoformat(cv["focus_start_time"]) if cv.get("focus_start_time") else None
+                    cv["focus_end_time"] = datetime.datetime.fromisoformat(cv["focus_end_time"]) if cv.get("focus_end_time") else None
+                    converted.append(cv)
+                focus_intervals = converted
             record_process_session(
                 db=db,
                 executable_path=item["executable_path"],
@@ -259,13 +350,18 @@ def retry_failed_sessions() -> tuple[int, int]:
             success_count += 1
             print(f"[Failed Queue] 重试成功: {item['executable_name']}")
         except Exception as e:
-            db.rollback()
+            if db is not None:
+                db.rollback()
+            retry_count = int(item.get("retry_count", 0))
             item["last_error"] = str(e)
-            item["failed_at"] = datetime.datetime.now().isoformat()
+            item["failed_at"] = now.isoformat()
+            item["next_retry_at"] = (now + datetime.timedelta(
+                seconds=_retry_delay_seconds(retry_count))).isoformat()
             remaining.append(item)
             print(f"[Failed Queue] 重试失败 ({item['retry_count']}/{_MAX_RETRIES}): {item['executable_name']} - {e}")
         finally:
-            db.close()
+            if db is not None:
+                db.close()
 
     if success_count:
         try:
@@ -274,7 +370,8 @@ def retry_failed_sessions() -> tuple[int, int]:
         except Exception:
             pass
 
-    _save_failed_queue(remaining)
+    if not _save_failed_queue(remaining):
+        print("[Failed Queue] failed to persist remaining sessions")
     return success_count, len(remaining)
 
 
@@ -282,23 +379,41 @@ def get_failed_queue_count() -> int:
     return len(_load_failed_queue())
 
 
+def get_dead_letter_count() -> int:
+    return len(_load_dead_queue())
+
+
 def restore_dead_letter_sessions() -> int:
     """
-    程序启动时调用：把冷存储的死信捞回主队列重新重试。
-    死信的 retry_count 会被重置为 0，然后清空冷存储文件。
-    返回捞回的会话数量。
+    手动调用：把冷存储的死信捞回主队列重新重试。
+    死信的 retry_count 会被重置为 0；主队列写入成功后清空冷存储。
+    返回本次新捞回的会话数量（主队列已有的重复项会被跳过）。
     """
     dead = _load_dead_queue()
     if not dead:
         return 0
     main_queue = _load_failed_queue()
+    existing_keys = {_session_key(item) for item in main_queue}
+    now = _now()
+    restored = 0
     for item in dead:
+        key = _session_key(item)
+        if key in existing_keys:
+            continue
         item["retry_count"] = 0
+        item["next_retry_at"] = now.isoformat()
+        item["failed_at"] = now.isoformat()
         main_queue.append(item)
-    _save_failed_queue(main_queue)
-    _save_dead_queue([])
+        existing_keys.add(key)
+        restored += 1
+    if not _save_failed_queue(main_queue):
+        print("[Failed Queue] failed to restore dead letters; kept cold storage")
+        return 0
+    if not _save_dead_queue([]):
+        print("[Failed Queue] restored queued items but failed to clear cold storage")
+        return restored
     print(f"[Failed Queue] 已从冷存储捞回 {len(dead)} 条死信会话到主队列")
-    return len(dead)
+    return restored
 
 
 # --- 基础类型 ---
@@ -567,9 +682,11 @@ class GlobalMonitorWorker(QObject):
                 for s in self._active_sessions.values()
             ]
 
-    def _write_checkpoint(self) -> None:
+    def _write_checkpoint(self, extra: list = None) -> None:
         try:
             snap = self._checkpoint_snapshot()
+            if extra:
+                snap.extend(extra)
             with _CHECKPOINT_LOCK:
                 if snap:
                     _atomic_write_json(_CHECKPOINT_PATH, snap)
@@ -578,7 +695,7 @@ class GlobalMonitorWorker(QObject):
         except Exception as e:
             print(f"[Checkpoint] 写入检查点失败: {e}")
 
-    def _save_session(self, session: ActiveSession):
+    def _save_session(self, session: ActiveSession, update_checkpoint: bool = True) -> bool:
         from db.database import SessionLocal
         from core.tracker import record_process_session
         end_time = datetime.datetime.now()
@@ -586,22 +703,28 @@ class GlobalMonitorWorker(QObject):
         # 不会进入 focus_intervals，会被 record_process_session 直接丢弃。
         self._close_focus_interval(session, end_time)
         if (end_time - session.start_time).total_seconds() < 2:
-            self._write_checkpoint()
-            return
-        db = SessionLocal()
+            if update_checkpoint:
+                self._write_checkpoint()
+            return True
+        db = None
+        queued = False
+        persisted = False
         try:
+            db = SessionLocal()
             record_process_session(db=db,
                                    executable_path=session.exe_path,
                                    executable_name=session.exe_name,
                                    start_time=session.start_time,
                                    end_time=end_time,
                                    focus_intervals=session.focus_intervals)
+            persisted = True
             self.session_finished.emit(session.exe_path, session.exe_name,
                                        int((end_time - session.start_time).total_seconds()))
         except Exception as e:
             # 不再静默吞掉：写入文件队列，并通知 UI
-            db.rollback()
-            _enqueue_failed_session(
+            if db is not None:
+                db.rollback()
+            queued = _enqueue_failed_session(
                 session.exe_path,
                 session.exe_name,
                 session.start_time,
@@ -612,18 +735,43 @@ class GlobalMonitorWorker(QObject):
             self.session_save_failed.emit(session.exe_name, str(e))
             print(f"[DB Save Error] {e} — 已入队稍后重试")
         finally:
-            db.close()
+            if db is not None:
+                db.close()
             # 已落库/入队的会话从检查点移除，避免重启后重复补录。
-            self._write_checkpoint()
+            if update_checkpoint:
+                extra = []
+                if not persisted and not queued:
+                    extra.append({
+                        "executable_path": session.exe_path,
+                        "executable_name": session.exe_name,
+                        "start_time": session.start_time.isoformat(),
+                        "focus_intervals": _serialize_intervals(
+                            session.focus_intervals),
+                        "open_focus_title": None,
+                        "open_focus_start": None,
+                        "checkpoint_at": end_time.isoformat(),
+                    })
+                self._write_checkpoint(extra or None)
+        return persisted or queued
 
     def _force_close_all(self):
+        snapshot = self._checkpoint_snapshot()
         with QMutexLocker(self._mutex):
             sessions = list(self._active_sessions.values())
             self._active_sessions.clear()
             self._pid_to_path.clear()
+        all_saved = True
         for session in sessions:
-            self._save_session(session)
-        _remove_checkpoint()
+            all_saved = self._save_session(
+                session, update_checkpoint=False) and all_saved
+        if all_saved:
+            _remove_checkpoint()
+        elif snapshot:
+            try:
+                with _CHECKPOINT_LOCK:
+                    _atomic_write_json(_CHECKPOINT_PATH, snapshot)
+            except Exception as e:
+                print(f"[Checkpoint] failed to preserve sessions: {e}")
 
     def _emit_status(self):
         status_data = {}

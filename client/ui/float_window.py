@@ -31,7 +31,8 @@ from util.icon import get_exe_icon
 from util.path import normalize_exe_path
 from util.winevent import (EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
                            WinEventWatcher, is_foreign_fullscreen_topmost)
-from ui.theme import is_dark_theme
+from ui.theme import is_dark_theme, resolve_ui_style
+from ui.tokens import palette_for
 
 
 _STATE_COLORS = {
@@ -557,6 +558,16 @@ class FloatWindow(QWidget):
 
     def _theme_colors(self):
         is_dark = is_dark_theme()
+        if resolve_ui_style() == "modern":
+            palette = palette_for(is_dark)
+            bg = QColor(palette["surface"])
+            bg.setAlpha(235 if is_dark else 246)
+            return {
+                "bg": bg,
+                "border": QColor(palette["border_strong"]),
+                "text": QColor(palette["text"]),
+                "muted": QColor(palette["muted"]),
+            }
         if is_dark:
             return {
                 "bg": QColor(30, 41, 59, 235),
@@ -570,6 +581,20 @@ class FloatWindow(QWidget):
             "text": QColor(15, 23, 42),
             "muted": QColor(100, 116, 139),
         }
+
+    def _state_color(self):
+        state = self._state if self._state in _STATE_COLORS else "none"
+        if resolve_ui_style() == "modern":
+            palette = palette_for(is_dark_theme())
+            key = {
+                "focused": "success",
+                "running": "accent_text",
+                "idle": "muted",
+                "paused": "muted",
+                "none": "muted",
+            }[state]
+            return QColor(palette[key])
+        return QColor(_STATE_COLORS[state])
 
     def showEvent(self, event):
         # 显示时启动前台轮询与全屏检测定时器，并立即夺顶
@@ -655,7 +680,7 @@ class FloatWindow(QWidget):
                 p.restore()
 
         # 状态环（跟随容器圆角形状；画在图标上层，保持可见）
-        ring = QColor(_STATE_COLORS.get(self._state, _STATE_COLORS["none"]))
+        ring = self._state_color()
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(ring, 3 * s))
         p.drawRoundedRect(

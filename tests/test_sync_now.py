@@ -24,6 +24,8 @@ def check(name, cond):
 
 class FakeWorker(QObject):
     status_updated = Signal(str)
+    sync_finished = Signal(bool, str)
+    auth_expired = Signal()
     finished = Signal()
 
     def __init__(self, token_provider, interval_seconds=60):

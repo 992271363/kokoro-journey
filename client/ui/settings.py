@@ -22,6 +22,8 @@ from util.state import update_state
 from util.format import format_seconds_to_text
 from util import le
 from core.http_client import validate_proxy_address
+from core import sync_state
+from core.sync import get_pending_sync_count
 
 
 # “恢复默认设置”的单一来源：(控件属性名, 控件类型, 默认值)。
@@ -45,6 +47,7 @@ _RESET_SPEC = [
     ("le_dir_edit", "text", ""),
     ("radio_dbl_launch", "checked", True),
     ("radio_system", "checked", True),
+    ("radio_style_modern", "checked", True),
     ("radio_fmt_english", "checked", True),
     ("check_float_enabled", "checked", True),
     ("check_float_on_top", "checked", True),
@@ -405,6 +408,24 @@ class SettingsDialog(QDialog):
         theme_layout.addWidget(self.radio_system)
         appearance.addRow(theme_label, theme_layout)
 
+        style_label = QLabel("界面风格:")
+        self.radio_style_modern = QRadioButton("极简（侧边栏）")
+        self.radio_style_modern.setToolTip("当前版本：左侧栏导航 + 顶部搜索栏")
+        self.radio_style_classic = QRadioButton("经典（工具栏）")
+        self.radio_style_classic.setToolTip("旧版：顶部工具栏与菜单栏布局")
+        self.style_group = QButtonGroup(self)
+        self.style_group.addButton(self.radio_style_modern)
+        self.style_group.addButton(self.radio_style_classic)
+        if Settings().get("uiStyle", "modern") == "classic":
+            self.radio_style_classic.setChecked(True)
+        else:
+            self.radio_style_modern.setChecked(True)
+
+        style_layout = QHBoxLayout()
+        style_layout.addWidget(self.radio_style_modern)
+        style_layout.addWidget(self.radio_style_classic)
+        appearance.addRow(style_label, style_layout)
+
         time_format_label = QLabel("时间格式:")
         self.radio_fmt_chinese = QRadioButton("中文（39小时56分13秒）")
         self.radio_fmt_english = QRadioButton("英文（39h56m13s）")
@@ -503,7 +524,7 @@ class SettingsDialog(QDialog):
         sync_form.setContentsMargins(0, 0, 0, 0)
 
         self._sync_enabled = bool(Settings().get("syncEnabled", True))
-        self.check_sync_enabled = QCheckBox()
+        self.check_sync_enabled = QCheckBox("启用后台同步（活动数据）")
         self.check_sync_enabled.setChecked(self._sync_enabled)
         self.check_sync_enabled.setToolTip("勾选启用后台自动同步，取消勾选则整条设置变暗且不再自动同步。")
         self.check_sync_enabled.stateChanged.connect(self._on_sync_enabled_changed)
@@ -527,6 +548,36 @@ class SettingsDialog(QDialog):
         sync_row.addStretch()
         sync_form.addRow(sync_row)
         box.addLayout(sync_form)
+
+        self._sync_status_label = QLabel("状态：正在读取...")
+        self._sync_status_label.setWordWrap(True)
+        box.addWidget(self._sync_status_label)
+
+        self._sync_last_label = QLabel("上次同步：尚未同步")
+        self._sync_last_label.setWordWrap(True)
+        self._sync_last_label.setProperty("role", "muted")
+        box.addWidget(self._sync_last_label)
+
+        self._sync_pending_label = QLabel("待上传会话：0 条")
+        self._sync_pending_label.setProperty("role", "muted")
+        box.addWidget(self._sync_pending_label)
+
+        self.btn_sync_now = QPushButton("立即同步")
+        self.btn_sync_now.setToolTip("立即在后台执行一次活动数据上传和拉取。")
+        self.btn_sync_now.clicked.connect(self._on_sync_now)
+        box.addWidget(self.btn_sync_now)
+
+        sync_hint = QLabel("同步会话、焦点和统计；云存档请在“云存档”页单独设置。")
+        sync_hint.setWordWrap(True)
+        sync_hint.setProperty("role", "muted")
+        box.addWidget(sync_hint)
+
+        self._sync_inflight = False
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(5000)
+        self._sync_timer.timeout.connect(self._refresh_sync_panel)
+        self._sync_timer.start()
+        self._connect_sync_panel()
         self._apply_sync_enabled_state()
 
         box.addWidget(self._section_title("暂离检测"))
@@ -794,10 +845,100 @@ class SettingsDialog(QDialog):
         checked = self.check_sync_enabled.isChecked()
         self._sync_label.setEnabled(checked)
         self.spin_sync_interval.setEnabled(checked)
+        if hasattr(self, "_sync_timer"):
+            self._refresh_sync_panel()
 
     def _on_sync_enabled_changed(self, state):
         self._apply_sync_enabled_state()
         Settings().set("syncEnabled", bool(state))
+
+    def _connect_sync_panel(self):
+        controller = getattr(self.parent(), "sync_controller", None)
+        if controller is None:
+            return
+        for signal, slot in (
+            (getattr(controller, "status_updated", None), self._on_sync_status),
+            (getattr(controller, "sync_finished", None), self._on_sync_finished),
+        ):
+            if signal is None:
+                continue
+            try:
+                signal.connect(slot)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _disconnect_sync_panel(self):
+        controller = getattr(self.parent(), "sync_controller", None)
+        if controller is None:
+            return
+        for signal, slot in (
+            (getattr(controller, "status_updated", None), self._on_sync_status),
+            (getattr(controller, "sync_finished", None), self._on_sync_finished),
+        ):
+            if signal is None:
+                continue
+            try:
+                signal.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _on_sync_status(self, message: str):
+        self._sync_status_label.setText(f"状态：{message}")
+
+    def _on_sync_finished(self, ok: bool, message: str):
+        self._sync_inflight = False
+        self._refresh_sync_panel()
+
+    def _on_sync_now(self):
+        if self._sync_inflight or not self.check_sync_enabled.isChecked():
+            return
+        mw = self.parent()
+        if not getattr(mw, "token", None):
+            return
+        controller = getattr(mw, "sync_controller", None)
+        if controller is None:
+            return
+        self._sync_inflight = True
+        self._sync_status_label.setText("状态：正在请求同步…")
+        self.btn_sync_now.setEnabled(False)
+        if hasattr(mw, "run_immediate_sync"):
+            mw.run_immediate_sync()
+        else:
+            controller.request_sync_now()
+
+    def _refresh_sync_panel(self):
+        if not hasattr(self, "_sync_status_label"):
+            return
+        mw = self.parent()
+        logged_in = bool(getattr(mw, "token", None))
+        enabled = self.check_sync_enabled.isChecked()
+
+        try:
+            info = sync_state.get_activity_sync_info()
+        except Exception:
+            info = {"at": None, "ok": None, "message": ""}
+        if info.get("at"):
+            when = str(info["at"]).replace("T", " ")
+            result = "成功" if info.get("ok") else "失败"
+            detail = f"：{info['message']}" if info.get("message") else ""
+            self._sync_last_label.setText(f"上次同步：{when}（{result}）{detail}")
+        else:
+            self._sync_last_label.setText("上次同步：尚未同步")
+
+        try:
+            pending = get_pending_sync_count()
+            self._sync_pending_label.setText(f"待上传会话：{pending} 条")
+        except Exception:
+            self._sync_pending_label.setText("待上传会话：未知")
+
+        if not enabled:
+            self._sync_status_label.setText("状态：后台同步已关闭")
+        elif not logged_in:
+            self._sync_status_label.setText("状态：未登录，请先在主界面登录")
+        elif not self._sync_inflight:
+            self._sync_status_label.setText("状态：空闲")
+
+        self.btn_sync_now.setEnabled(enabled and logged_in and not self._sync_inflight)
 
     def _on_proxy_address_changed(self, text: str) -> None:
         ok, msg = validate_proxy_address(text)
@@ -908,6 +1049,7 @@ class SettingsDialog(QDialog):
                     mw.sync_controller.resume()
                 else:
                     mw.sync_controller.pause()
+                self._refresh_sync_panel()
         except Exception:
             pass
 
@@ -951,14 +1093,20 @@ class SettingsDialog(QDialog):
         Settings().set("minimizeOnStart", self.check_minimize_on_start.isChecked())
 
         if self.radio_light.isChecked():
-            apply_theme("light")
+            mode = "light"
         elif self.radio_dark.isChecked():
-            apply_theme("dark")
+            mode = "dark"
         else:
-            apply_theme("system")
+            mode = "system"
+        style = "classic" if self.radio_style_classic.isChecked() else "modern"
 
-        if hasattr(self.parent(), "_refresh_toolbar_icons"):
-            self.parent()._refresh_toolbar_icons()
+        mw = self.parent()
+        if hasattr(mw, "apply_ui_style"):
+            mw.apply_ui_style(style, mode)
+        else:
+            apply_theme(mode, style)
+            if hasattr(mw, "_refresh_toolbar_icons"):
+                mw._refresh_toolbar_icons()
 
         if hasattr(self.parent(), "_apply_tray_visibility"):
             self.parent()._apply_tray_visibility()
@@ -1021,6 +1169,12 @@ class SettingsDialog(QDialog):
     def _on_accept(self):
         if self._save_settings():
             self.accept()
+
+    def done(self, result):
+        if hasattr(self, "_sync_timer"):
+            self._sync_timer.stop()
+        self._disconnect_sync_panel()
+        super().done(result)
 
     def _open_zoom_dialog(self):
         dialog = ZoomDialog(self, self.parent())

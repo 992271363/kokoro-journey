@@ -306,17 +306,15 @@ class RadarWidget(QWidget):
         painter.end()
 
 
-class AnalysisDialog(QDialog):
+class AnalysisView(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("分析")
-        self.resize(920, 660)
         self._scope = an.SCOPE_TODAY
-        self._metric = 0  # 0 专注 / 1 打开 / 2 关闭
+        self._metric = 0
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(20, 16, 20, 20)
+        root.setSpacing(12)
 
         # 顶部：时间范围
         bar = QHBoxLayout()
@@ -344,10 +342,6 @@ class AnalysisDialog(QDialog):
         self._build_tab_heatmap()
         self._build_tab_persona()
         self._build_tab_apps()
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Close)
-        buttons.rejected.connect(self.reject)
-        root.addWidget(buttons)
 
         self._reload()
 
@@ -532,3 +526,17 @@ class AnalysisDialog(QDialog):
             f"、打开 {prev['opens']} / 关闭 {prev['closes']}<br>"
             f"专注增减 {format_seconds_to_text(d['focus'])}{pct}，运行增减 {format_seconds_to_text(d['lifetime'])}"
         )
+
+class AnalysisDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("分析")
+        self.resize(980, 720)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.view = AnalysisView(self)
+        layout.addWidget(self.view, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)

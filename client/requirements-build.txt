@@ -1,0 +1,5 @@
+# Kokoro Journey build tools (local/CI only; not shipped with the client).
+# Install: pip install -r client/requirements.txt -r client/requirements-build.txt
+#
+# Pin Nuitka so binaries stay reproducible across environments.
+Nuitka==4.1.3

@@ -70,6 +70,24 @@ old_dir = os.path.join(old_root, "Kokoro Journey")
 old_data_dir = os.path.join(old_dir, "data")
 old_db = os.path.join(old_data_dir, "local_client.db")
 
+
+def _tree_size(path):
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+if use_real:
+    free = shutil.disk_usage(old_root).free
+    if _tree_size(src) * 2 > free:
+        print("[INFO] 磁盘空间不足，改用合成旧版库验证迁移")
+        use_real = False
+
 if use_real:
     try:
         shutil.copytree(src, old_dir)
@@ -121,6 +139,9 @@ check("迁移后各表行数保持不变", before == after)
 
 con = sqlite3.connect(old_db)
 check("watched_applications.is_watched 列存在", has_col(con, "watched_applications", "is_watched"))
+check("watched_applications.created_at 列存在", has_col(con, "watched_applications", "created_at"))
+created_at = con.execute("SELECT created_at FROM watched_applications LIMIT 1").fetchone()[0]
+check("存量应用回填添加日期", created_at is not None)
 check("app_groups.sort_order 列存在", has_col(con, "app_groups", "sort_order"))
 check("app_groups.color 列存在", has_col(con, "app_groups", "color"))
 con.close()

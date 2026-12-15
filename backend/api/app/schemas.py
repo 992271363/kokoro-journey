@@ -20,6 +20,7 @@ class SyncFocusActivity(CamelAliasModel):
 
 # 客户端发来的每个会话的数据包
 class SyncProcessSession(CamelAliasModel):
+    session_uid: Optional[str] = None
     uid: str
     executable_name: str
     executable_path: str
@@ -34,6 +35,34 @@ class SyncProcessSession(CamelAliasModel):
     total_lifetime_seconds: int
     total_focus_seconds: int
     activities: List[SyncFocusActivity]
+
+
+class SyncedSession(CamelAliasModel):
+    server_id: int
+    session_uid: str
+    device_id: Optional[str] = None
+    uid: str
+    executable_name: str
+    executable_path: str
+    launch_path: Optional[str] = None
+    is_watched: bool = True
+    is_process_path_different: bool = False
+    is_path_exist: bool = True
+    launch_with_le: bool = False
+    process_name: str
+    session_start_time: datetime
+    session_end_time: datetime
+    total_lifetime_seconds: int
+    total_focus_seconds: int
+    activities: List[SyncFocusActivity]
+
+
+class SyncPullResponse(CamelAliasModel):
+    sessions: List[SyncedSession]
+    next_cursor: int
+    server_max_cursor: int
+    has_more: bool
+
 
 # 客户端发来的每日统计数据
 class SyncAppDailyUsage(CamelAliasModel):

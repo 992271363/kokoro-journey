@@ -7,10 +7,12 @@
 环境变量：
     KOKORO_COVERAGE=1         统计覆盖率（生成 coverage-html/ 与 coverage.xml）
     KOKORO_COVERAGE_MIN=30    可选：低于该行覆盖率则失败（默认不设门槛）
+    KOKORO_COVERAGE_BRANCH_MIN=20  可选：低于该分支覆盖率则失败
 
 不依赖 pytest；每个测试脚本自身用退出码表示结果。
 """
 import glob
+import json
 import os
 import subprocess
 import sys
@@ -24,9 +26,9 @@ _TIMEOUT = int(os.environ.get("KOKORO_TEST_TIMEOUT", "300"))
 
 _COVERAGE = os.environ.get("KOKORO_COVERAGE") == "1"
 _COVERAGE_MIN = os.environ.get("KOKORO_COVERAGE_MIN", "").strip()
-# 先只统计核心逻辑与数据层；UI 的覆盖率参考价值低，避免拉低整体数字。
+_COVERAGE_BRANCH_MIN = os.environ.get("KOKORO_COVERAGE_BRANCH_MIN", "").strip()
 _COVERAGE_SOURCE = "core,db,ui,util"
-_COVERAGE_INCLUDE = "core/*,db/*,util/*"
+_COVERAGE_INCLUDE = "core/*,db/*,ui/*,util/*"
 
 
 def discover(filters):
@@ -53,6 +55,29 @@ def _run_coverage_report():
         report.append(f"--fail-under={_COVERAGE_MIN}")
     report_ok = subprocess.run(report, cwd=_CLIENT).returncode == 0
 
+    branch_ok = True
+    if _COVERAGE_BRANCH_MIN:
+        json_path = os.path.join(_ROOT, "coverage.json")
+        make_json = subprocess.run(
+            [sys.executable, "-m", "coverage", "json", "-o", json_path,
+             f"--include={_COVERAGE_INCLUDE}"],
+            cwd=_CLIENT,
+        )
+        branch_ok = False
+        if make_json.returncode == 0:
+            try:
+                with open(json_path, encoding="utf-8") as f:
+                    totals = json.load(f).get("totals", {})
+                total = int(totals.get("num_branches", 0))
+                covered = int(totals.get("covered_branches", 0))
+                pct = 100.0 if total == 0 else covered * 100.0 / total
+                branch_min = float(_COVERAGE_BRANCH_MIN)
+                print(f"分支覆盖率 {pct:.2f}%（门槛 {branch_min:.2f}%）",
+                      flush=True)
+                branch_ok = pct >= branch_min
+            except (OSError, ValueError, TypeError) as e:
+                print(f"分支覆盖率读取失败: {e}", flush=True)
+
     subprocess.run(
         [sys.executable, "-m", "coverage", "html",
          "-d", os.path.join(_ROOT, "coverage-html"),
@@ -65,7 +90,7 @@ def _run_coverage_report():
          f"--include={_COVERAGE_INCLUDE}"],
         cwd=_CLIENT,
     )
-    return report_ok
+    return report_ok and branch_ok
 
 
 def main():
@@ -90,8 +115,8 @@ def main():
         env["QT_QPA_PLATFORM"] = "offscreen"
         cmd = [sys.executable, test]
         if _COVERAGE:
-            cmd = [sys.executable, "-m", "coverage", "run", "--parallel-mode",
-                   f"--source={_COVERAGE_SOURCE}", test]
+            cmd = [sys.executable, "-m", "coverage", "run", "--branch",
+                   "--parallel-mode", f"--source={_COVERAGE_SOURCE}", test]
         try:
             proc = subprocess.run(cmd, cwd=_CLIENT, env=env, timeout=_TIMEOUT)
             code = proc.returncode

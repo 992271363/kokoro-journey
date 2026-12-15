@@ -20,7 +20,7 @@ marked = []
 results = []
 
 
-def fake_send(chunk, endpoint, token, timeout=30):
+def fake_send(chunk, endpoint, token, timeout=30, device_id=None, **kwargs):
     sent.append({"endpoint": endpoint, "chunk": [dict(x) for x in chunk]})
     return results.pop(0) if results else True
 

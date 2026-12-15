@@ -7,6 +7,26 @@ def normalize_exe_path(path: str) -> str:
     return os.path.normcase(os.path.normpath(path.strip()))
 
 
+def app_paths_exist(executable_path: str, launch_path: str = None) -> bool:
+    """本机事实判断：追踪路径和实际启动路径都必须存在。"""
+    exe_path = normalize_exe_path(executable_path)
+    if not exe_path or not os.path.isfile(exe_path):
+        return False
+    effective_launch = normalize_exe_path(launch_path) if launch_path else exe_path
+    return os.path.isfile(effective_launch)
+
+
+def app_location_dir(executable_path: str, launch_path: str = None) -> str:
+    """返回“打开到游戏所在位置”应打开的目录：启动路径优先，缺失回退追踪路径。"""
+    launch = normalize_exe_path(launch_path) if launch_path else ""
+    if launch and os.path.isfile(launch):
+        return os.path.dirname(launch)
+    exe = normalize_exe_path(executable_path)
+    if exe and os.path.isfile(exe):
+        return os.path.dirname(exe)
+    return ""
+
+
 import sys
 import json
 

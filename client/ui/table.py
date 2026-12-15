@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from PySide6.QtCore import Qt, Signal, QObject, QSize
@@ -10,10 +11,13 @@ from PySide6.QtWidgets import (
 from typing import Dict, List, Optional
 from util.format import format_seconds_to_text
 from util.icon import get_exe_icon
+from util.path import app_location_dir, app_paths_exist
 from db.repository import AppInfo, AppRepository
 from util.config import Settings
 from ui import table_columns as tc
 from ui.table_sort import SortableTableWidgetItem, SortController, NOT_RUNNING as _NOT_RUNNING
+from ui.theme import current_ui_style
+from ui.tokens import palette_for
 
 
 @dataclass
@@ -44,6 +48,23 @@ def should_offer_le_launch(launch_with_le: bool) -> bool:
 EXE_PATH_ROLE = Qt.UserRole + 510
 
 _LIGHT_STATUS_COLORS = {
+    "path_missing": "#B23A3A",
+    "not_watched": "#958C8E",
+    "not_running": "#D6CECA",
+    "focused": "#2F6F52",
+    "running": "#B84C63",
+}
+
+_STATUS_VALUE_TO_KEY = {1: "running", 2: "focused", 0: "not_running", -1: "not_watched", -2: "path_missing"}
+_DARK_STATUS_COLORS = {
+    "path_missing": "#E06B6B",
+    "not_watched": "#7C7275",
+    "not_running": "#493F42",
+    "focused": "#6FBF97",
+    "running": "#E58A9C",
+}
+
+_CLASSIC_LIGHT_STATUS_COLORS = {
     "path_missing": "#ef4444",
     "not_watched": "#94a3b8",
     "not_running": "#cbd5e1",
@@ -51,14 +72,28 @@ _LIGHT_STATUS_COLORS = {
     "running": "#3b82f6",
 }
 
-_STATUS_VALUE_TO_KEY = {1: "running", 2: "focused", 0: "not_running", -1: "not_watched", -2: "path_missing"}
-_DARK_STATUS_COLORS = {
+_CLASSIC_DARK_STATUS_COLORS = {
     "path_missing": "#ef4444",
     "not_watched": "#64748b",
     "not_running": "#475569",
     "focused": "#22c55e",
     "running": "#3b82f6",
 }
+
+
+def _header_colors(dark: bool) -> dict:
+    if current_ui_style() == "classic":
+        return {
+            "muted": "#94a3b8",
+            "border_strong": "#334155" if dark else "#e4e4e7",
+        }
+    return palette_for(dark)
+
+
+def _status_colors(dark: bool) -> dict:
+    if current_ui_style() == "classic":
+        return dict(_CLASSIC_DARK_STATUS_COLORS if dark else _CLASSIC_LIGHT_STATUS_COLORS)
+    return dict(_DARK_STATUS_COLORS if dark else _LIGHT_STATUS_COLORS)
 
 
 class StyledHeaderView(QHeaderView):
@@ -70,21 +105,19 @@ class StyledHeaderView(QHeaderView):
         self.setSortIndicatorShown(True)
         self.setMouseTracking(True)
         self._drag_logical = -1
-        self._arrow_color = QColor(0x47, 0x55, 0x69)
-        self._divider_color = QColor(0x94, 0xa3, 0xb8)
-        self._name_col = 2       # 名称列位置（随列配置变化，由表格更新）
+        colors = _header_colors(False)
+        self._arrow_color = QColor(colors["muted"])
+        self._divider_color = QColor(colors["border_strong"])
+        self._name_col = 2
 
     def set_name_column(self, index: int):
         self._name_col = index
         self.viewport().update()
 
     def set_dark_mode(self, is_dark: bool):
-        if is_dark:
-            self._arrow_color = QColor(0x94, 0xa3, 0xb8)
-            self._divider_color = QColor(0x47, 0x55, 0x69)
-        else:
-            self._arrow_color = QColor(0x47, 0x55, 0x69)
-            self._divider_color = QColor(0x94, 0xa3, 0xb8)
+        colors = _header_colors(is_dark)
+        self._arrow_color = QColor(colors["muted"])
+        self._divider_color = QColor(colors["border_strong"])
         self.viewport().update()
 
     def _is_on_resizable_edge(self, pos):
@@ -173,7 +206,7 @@ class AppTableManager(QObject):
         self._row_paths: List[str] = []          # 行顺序（行号 -> exe_path）
         self._group_names: Dict[int, str] = {}   # 分组 id -> 名称
         self._is_dark = False
-        self._status_colors = dict(_LIGHT_STATUS_COLORS)
+        self._status_colors = _status_colors(False)
         self._status_icon_cache: Dict[tuple, QIcon] = {}
         self._header = None
         self._editing_rename = False
@@ -186,6 +219,7 @@ class AppTableManager(QObject):
 
         # 列偏好（含旧的“按列号”偏好一次性迁移）
         tc.migrate_legacy_prefs(self._settings)
+        tc.migrate_added_date_visible(self._settings)
         self._order_ids = tc.load_order(self._settings)
         self._visible_ids = tc.load_visible(self._settings, self._order_ids)
 
@@ -194,7 +228,7 @@ class AppTableManager(QObject):
 
     def set_dark_mode(self, is_dark: bool):
         self._is_dark = is_dark
-        self._status_colors = dict(_DARK_STATUS_COLORS if is_dark else _LIGHT_STATUS_COLORS)
+        self._status_colors = _status_colors(is_dark)
         if self._header:
             self._header.set_dark_mode(is_dark)
         self._repaint_status_icons()
@@ -240,6 +274,7 @@ class AppTableManager(QObject):
             font.setPointSizeF(base_pt * factor)
         self.table.setFont(font)
         self.table.horizontalHeader().setFont(font)
+        self.table.verticalHeader().setDefaultSectionSize(max(36, int(round(48 * factor))))
 
         row_h = QFontMetrics(font).height() + 12
         icon_sz = max(8, int(round(20 * factor)))
@@ -273,7 +308,9 @@ class AppTableManager(QObject):
         self.table.doubleClicked.connect(self._on_double_clicked)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_context_menu)
-        self.table.setAlternatingRowColors(True)
+        self.table.setAlternatingRowColors(False)
+        self.table.verticalHeader().setDefaultSectionSize(48)
+        self.table.verticalHeader().setMinimumSectionSize(36)
         self.table.setIconSize(QSize(20, 20))
 
         f2_shortcut = QShortcut(Qt.Key_F2, self.table)
@@ -322,6 +359,7 @@ class AppTableManager(QObject):
             "interactive": QHeaderView.Interactive,
             "fixed": QHeaderView.Fixed,
             "contents": QHeaderView.ResizeToContents,
+            "stretch": QHeaderView.Stretch,
         }
         for c, cid in enumerate(cols):
             spec = tc.COLUMNS[cid]
@@ -330,6 +368,12 @@ class AppTableManager(QObject):
 
         # 名称列分隔线 + 内联编辑委托
         name_col = self.col_index("name")
+        if name_col >= 0:
+            # Stretch 模式下 setColumnWidth 会被忽略，显式重申一次
+            header.setSectionResizeMode(name_col, QHeaderView.Stretch)
+            header.setStretchLastSection(False)
+        else:
+            header.setStretchLastSection(True)
         if self._header is not None:
             self._header.set_name_column(name_col)
         self._name_delegate = _NameEditorDelegate(self.table)
@@ -640,6 +684,11 @@ class AppTableManager(QObject):
             item.setData(Qt.UserRole, app.first_seen_at_ts or 0)
             return item
 
+        if cid == "added_date":
+            item = SortableTableWidgetItem(app.added_at or "—")
+            item.setData(Qt.UserRole, app.added_at_ts or 0)
+            return item
+
         if cid == "last_ended_at":
             item = SortableTableWidgetItem(app.last_ended_at or "—")
             item.setData(Qt.UserRole, app.last_ended_at_ts or 0)
@@ -726,7 +775,7 @@ class AppTableManager(QObject):
         st.focused = False
         st.session_focus = _NOT_RUNNING
         st.session_lifetime = _NOT_RUNNING
-        if app.is_path_exist and app.is_watched:
+        if app_paths_exist(app.executable_path, app.launch_path) and app.is_watched:
             st.status_value, st.status_text = 0, "未运行"
         else:
             self._reset_row_status(st)
@@ -804,8 +853,10 @@ class AppTableManager(QObject):
             st.focused = False
             st.session_focus = _NOT_RUNNING
             st.session_lifetime = _NOT_RUNNING
-        else:
+        elif app_paths_exist(st.app.exe_path, st.app.launch_path):
             st.status_value, st.status_text = 0, "未运行"
+        else:
+            st.status_value, st.status_text = -2, "路径不存在"
         # 同 update_status：写入期间关闭排序，避免改写排序列时整行重排导致错位写入
         self.table.setSortingEnabled(False)
         self._write_row(st)
@@ -826,6 +877,18 @@ class AppTableManager(QObject):
         else:
             self.launch_requested.emit(exe_path, False)
 
+    def _open_app_location(self, app_info: AppInfo):
+        folder = app_location_dir(app_info.exe_path, app_info.launch_path)
+        if not folder:
+            QMessageBox.information(
+                self.table, "打开到游戏所在位置", "追踪路径和启动路径都不存在。")
+            return
+        try:
+            os.startfile(folder)
+        except OSError as e:
+            QMessageBox.warning(
+                self.table, "打开到游戏所在位置", f"无法打开文件夹：\n{e}")
+
     def _on_context_menu(self, pos):
         row = self.table.currentRow()
         if row < 0:
@@ -845,6 +908,7 @@ class AppTableManager(QObject):
         detail_action = menu.addAction("查看详细信息")
         rename_action = menu.addAction("重命名...")
         launch_action = menu.addAction("启动此应用")
+        open_location_action = menu.addAction("打开到游戏所在位置")
         le_launch_action = None
         app_info = self._app_for_path(exe_path)
         if should_offer_le_launch(getattr(app_info, "launch_with_le", False)):
@@ -912,6 +976,8 @@ class AppTableManager(QObject):
             self._start_inline_rename(row, exe_path, self._display_name_of(exe_path))
         elif action == launch_action:
             self.launch_requested.emit(exe_path, False)
+        elif action == open_location_action:
+            self._open_app_location(app_info)
         elif le_launch_action is not None and action == le_launch_action:
             self.launch_requested.emit(exe_path, True)
         elif action == toggle_watch_action:
@@ -1121,6 +1187,8 @@ class AppTableManager(QObject):
     def _adjust_name_column_width(self):
         name_col = self.col_index("name")
         if name_col < 0:
+            return
+        if self.table.horizontalHeader().sectionResizeMode(name_col) == QHeaderView.Stretch:
             return
 
         cell_fm = QFontMetrics(self.table.font())

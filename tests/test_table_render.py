@@ -46,6 +46,7 @@ def make_app(path, **kwargs):
         total_lifetime_seconds=0,
         last_start_at="",
         first_seen_at="",
+        added_at="",
     )
     values.update(kwargs)
     return AppInfo(**values)
@@ -63,8 +64,10 @@ apps = [
         total_lifetime_seconds=7200,
         last_start_at="2026-01-01 10:00",
         first_seen_at="2026-01-01 09:00",
+        added_at="2026-01-01 08:00",
         last_start_at_ts=100.0,
         first_seen_at_ts=90.0,
+        added_at_ts=80.0,
         last_ended_at="2026-01-01 11:00",
         last_ended_at_ts=110.0,
         custom_name="我的游戏",
@@ -128,6 +131,10 @@ check("最后启动时间", text("last_started_at", st) == "2026-01-01 10:00"
       and role("last_started_at", st) == 100.0)
 check("首次启动时间", text("first_seen_at", st) == "2026-01-01 09:00"
       and role("first_seen_at", st) == 90.0)
+check("添加日期", text("added_date", st) == "2026-01-01 08:00"
+      and role("added_date", st) == 80.0)
+check("无添加日期显示占位", text("added_date", st_unwatched) == "—"
+      and role("added_date", st_unwatched) == 0)
 check("最后结束时间", text("last_ended_at", st) == "2026-01-01 11:00"
       and role("last_ended_at", st) == 110.0)
 check("无结束时间显示占位", text("last_ended_at", st_unwatched) == "—"

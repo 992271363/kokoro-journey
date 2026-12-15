@@ -10,7 +10,7 @@ from db.models import (
     WatchedApplication, AppUsageSummary, AppDailyUsage,
     ProcessSession, FocusActivity
 )
-from util.path import get_data_dir, normalize_exe_path
+from util.path import app_paths_exist, get_data_dir, normalize_exe_path
 
 
 _BACKEND_UID_MAX_LEN = 64
@@ -143,10 +143,11 @@ def _build_export_json() -> dict:
                 "launch_path": app.launch_path,
                 "is_watched": app.is_watched,
                 "is_process_path_different": app.is_process_path_different,
-                "is_path_exist": app.is_path_exist,
+                "is_path_exist": app_paths_exist(app.executable_path, app.launch_path),
                 "launch_with_le": bool(app.launch_with_le),
                 "total_focus_hours": round(summary.total_focus_time_seconds / 3600.0, 2) if summary else 0.0,
                 "total_lifetime_hours": round(summary.total_lifetime_seconds / 3600.0, 2) if summary else 0.0,
+                "created_at": app.created_at.strftime("%Y-%m-%d %H:%M") if app.created_at else None,
                 "first_seen": summary.first_seen_at.strftime("%Y-%m-%d %H:%M") if summary and summary.first_seen_at else None,
                 "last_seen": summary.last_seen_end_at.strftime("%Y-%m-%d %H:%M") if summary and summary.last_seen_end_at else None,
                 "daily_usage": daily_list,
@@ -214,7 +215,7 @@ def _import_from_json(data: dict) -> None:
     from db.database import engine
     from db.models import Base
     from core.tracker import add_or_get_watched_app
-    from core.daily_rebuild import rebuild_app_daily_usage
+    from core.daily_rebuild import rebuild_app_usage
 
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
@@ -234,7 +235,7 @@ def _import_from_json(data: dict) -> None:
             watched_app.launch_path = launch_path
             watched_app.is_watched = app_data.get("is_watched", True)
             watched_app.is_process_path_different = app_data.get("is_process_path_different", False)
-            watched_app.is_path_exist = app_data.get("is_path_exist", True)
+            watched_app.is_path_exist = app_paths_exist(exe_path, launch_path)
             watched_app.launch_with_le = bool(app_data.get("launch_with_le", False))
             # 自定义名称：新格式读 custom_name；旧格式把 name 当作自定义名
             if "custom_name" in app_data:
@@ -250,6 +251,11 @@ def _import_from_json(data: dict) -> None:
                     summary.first_seen_at = datetime.fromisoformat(app_data["first_seen"].replace(" ", "T"))
                 if app_data.get("last_seen"):
                     summary.last_seen_end_at = datetime.fromisoformat(app_data["last_seen"].replace(" ", "T"))
+                if app_data.get("created_at"):
+                    watched_app.created_at = datetime.fromisoformat(
+                        app_data["created_at"].replace(" ", "T"))
+                elif summary.first_seen_at:
+                    watched_app.created_at = summary.first_seen_at
 
             # 日统计不从 JSON 直接写入：app_daily_usage 是派生表，
             # 导入完会话与焦点活动后统一由 rebuild_app_daily_usage 重算，
@@ -282,7 +288,7 @@ def _import_from_json(data: dict) -> None:
                         db.add(activity)
 
             db.commit()
-        rebuild_app_daily_usage(db)
+        rebuild_app_usage(db, update_seen=False)
         db.commit()
     except Exception:
         db.rollback()
@@ -353,7 +359,7 @@ def merge_import_json(filepath: str, dry_run: bool = False,
                       progress_callback=None) -> tuple[bool, dict]:
     from db.database import SessionLocal
     from core.tracker import add_or_get_watched_app
-    from core.daily_rebuild import rebuild_app_daily_usage
+    from core.daily_rebuild import rebuild_app_usage
 
     if not os.path.exists(filepath):
         return False, {"error": "文件不存在"}
@@ -427,7 +433,7 @@ def merge_import_json(filepath: str, dry_run: bool = False,
                 if progress_callback:
                     progress_callback(f"[UPDATE] {exe_name}")
             else:
-                app = add_or_get_watched_app(db, exe_path, exe_name)
+                app = add_or_get_watched_app(db, exe_path, exe_name, commit=False)
                 stats["apps_added"] += 1
                 _apply_imported_uid(db, app, app_data.get("uid"), stats)
                 if progress_callback:
@@ -438,7 +444,7 @@ def merge_import_json(filepath: str, dry_run: bool = False,
                 app.launch_path = app_data["launch_path"]
             app.is_watched = app_data.get("is_watched", True)
             app.is_process_path_different = app_data.get("is_process_path_different", False)
-            app.is_path_exist = app_data.get("is_path_exist", True)
+            app.is_path_exist = app_paths_exist(exe_path, app.launch_path)
             app.launch_with_le = bool(app_data.get("launch_with_le", False))
             if "custom_name" in app_data:
                 app.custom_name = (app_data.get("custom_name") or None)
@@ -459,6 +465,11 @@ def merge_import_json(filepath: str, dry_run: bool = False,
                 if app_data.get("last_seen"):
                     summary.last_seen_end_at = datetime.fromisoformat(
                         app_data["last_seen"].replace(" ", "T"))
+                if app_data.get("created_at"):
+                    app.created_at = datetime.fromisoformat(
+                        app_data["created_at"].replace(" ", "T"))
+                elif app.created_at is None and summary.first_seen_at:
+                    app.created_at = summary.first_seen_at
 
             touched_app_ids.add(app.id)
 
@@ -508,7 +519,7 @@ def merge_import_json(filepath: str, dry_run: bool = False,
             stats["bak_path"] = ""
             return True, stats
 
-        rebuilt = rebuild_app_daily_usage(db, sorted(touched_app_ids))
+        rebuilt = rebuild_app_usage(db, sorted(touched_app_ids), update_seen=False)
         stats["daily_upserted"] = rebuilt["written"]
         stats["focus_clamped"] = rebuilt["focus_clamped"]
         if progress_callback:

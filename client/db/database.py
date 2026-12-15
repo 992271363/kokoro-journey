@@ -1,4 +1,8 @@
+import datetime
 import os
+import shutil
+import sqlite3
+
 from sqlalchemy import create_engine, text, event
 from sqlalchemy.orm import sessionmaker
 from db.models import Base
@@ -56,7 +60,37 @@ def _add_column(conn, table: str, column: str, ddl: str, post_sql: str = None) -
         return False
 
 
+def _backup_before_activity_sync_migration() -> str:
+    if not os.path.exists(db_path):
+        return ""
+    try:
+        with sqlite3.connect(db_path) as src:
+            columns = {row[1] for row in src.execute(
+                "PRAGMA table_info(process_sessions)")}
+            if not columns or "session_uid" in columns:
+                return ""
+            db_size = os.path.getsize(db_path)
+            free = shutil.disk_usage(os.path.dirname(db_path) or ".").free
+            if db_size * 2 > free:
+                print("[Local DB] 磁盘空间不足，跳过活动同步迁移备份。")
+                return ""
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_path = f"{db_path}.pre-activity-sync-{stamp}.bak"
+            try:
+                with sqlite3.connect(backup_path) as dst:
+                    src.backup(dst)
+            except Exception:
+                if os.path.exists(backup_path):
+                    os.remove(backup_path)
+                raise
+            return backup_path
+    except Exception as e:
+        print(f"[Local DB][Error] 活动同步迁移备份失败: {e}")
+        return ""
+
+
 def create_db_and_tables():
+    _backup_before_activity_sync_migration()
     Base.metadata.create_all(bind=engine)
 
     with engine.connect() as conn:
@@ -87,6 +121,36 @@ def create_db_and_tables():
 
         # 应用：用户自定义名称（存量库补列；NULL 表示未设置）
         _add_column(conn, "watched_applications", "custom_name", "custom_name VARCHAR")
+
+        # 应用：加入列表时间（存量库补列；优先用首次发现时间回填）
+        _add_column(conn, "watched_applications", "created_at", "created_at DATETIME",
+                    "UPDATE watched_applications SET created_at = COALESCE("
+                    "(SELECT first_seen_at FROM app_usage_summary "
+                    " WHERE app_usage_summary.application_id = watched_applications.id), "
+                    "datetime('now', 'localtime')) WHERE created_at IS NULL")
+
+        _add_column(
+            conn, "process_sessions", "session_uid", "session_uid VARCHAR",
+            "UPDATE process_sessions SET session_uid = lower(hex(randomblob(16))) "
+            "WHERE session_uid IS NULL OR session_uid = ''",
+        )
+        _add_column(conn, "process_sessions", "origin_device_id",
+                    "origin_device_id VARCHAR")
+
+        try:
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_process_sessions_session_uid "
+                "ON process_sessions (session_uid)"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_process_sessions_origin_device_id "
+                "ON process_sessions (origin_device_id)"
+            ))
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            MIGRATION_ERRORS.append(f"process_sessions.session_uid index: {e}")
+            print(f"[Local DB][Error] 迁移失败 process_sessions.session_uid index: {e}")
 
     if MIGRATION_ERRORS:
         print(f"[Local DB] 共有 {len(MIGRATION_ERRORS)} 项迁移未完成，可能影响部分功能。")

@@ -84,16 +84,8 @@ check("多分组 800×600 主控件仍可见", all(w.isVisible() for w in _main_
 check("分组溢出进入「…」",
       win._btn_group_overflow.isVisible() and len(win._hidden_group_buttons) > 0)
 
-win.setMinimumSize(0, 0)
-win.resize(520, 600)
-_settle()
-_ext = next((b for b in win._toolbar.findChildren(QToolButton)
-             if "Extension" in b.metaObject().className()), None)
-check("真溢出时扩展按钮可见", _ext is not None and _ext.isVisible())
-if _ext is not None:
-    check("扩展按钮为显式主题箭头",
-          _ext.arrowType() == Qt.NoArrow and not _ext.icon().isNull()
-          and _ext.toolTip() == "更多")
+check("新壳已接入侧边栏", hasattr(win, "sidebar") and win.sidebar.isVisible())
+check("新壳页面栈存在", hasattr(win, "_pages") and win._pages.count() >= 1)
 win.setMinimumSize(800, 600)
 win.resize(800, 600)
 _settle()
@@ -141,6 +133,24 @@ g = win2.geometry()
 check("frozen 恢复几何", (g.x(), g.y(), g.width(), g.height()) == exp)
 
 win2.deleteLater()
+app.processEvents()
+
+# --- 回归：最大化启动时表头不能因“先 show 后挂表头”而整行不可见 ---
+s.set("windowGeometry", {"x": 79, "y": 191, "width": 1148, "height": 645})
+s.set("windowState", "maximized")
+s.set("uiStyle", "classic")
+s.set("themeMode", "dark")
+s.set("tableZoom", 115)
+AppRepository.add_app(r"c:\window_state\header-regression.exe", "header-regression.exe")
+win3 = Mywindow()
+win3._width_locked = True
+win3.show()
+app.processEvents()
+header = win3.tableWidget.horizontalHeader()
+check("最大化启动表头可见", header.isVisible())
+check("最大化启动表头高度非零", header.height() > 0)
+
+win3.deleteLater()
 app.processEvents()
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

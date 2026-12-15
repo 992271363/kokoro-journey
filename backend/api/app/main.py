@@ -1,10 +1,11 @@
-from typing import List
+import uuid
+from typing import List, Optional
 from datetime import datetime, timezone, timedelta
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import FastAPI, Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import inspect, text
+from sqlalchemy import func, inspect, text
 from sqlalchemy.orm import Session
-from . import models, schemas, auth, database
+from . import activity_rebuild, models, schemas, auth, database
 from .routers import dashboard, saves, settings, analytics
 from .logger import logger
 
@@ -28,11 +29,26 @@ def normalize_start_time(dt: datetime) -> datetime:
         return None
     return dt.astimezone(timezone.utc).replace(microsecond=0)
 
+
+def _lock_user_for_sync(db: Session, user_id: int) -> None:
+    """串行化同一用户的同步事务，避免首次建应用/汇总时的唯一约束冲突与丢失更新。
+
+    InnoDB REPEATABLE READ 下，认证阶段已建立旧快照；同步路径的读取也必须用
+    FOR UPDATE（锁定读），否则等待锁后仍可能看不到上一个事务刚提交的数据。
+    """
+    db.query(models.User.id).filter(
+        models.User.id == user_id
+    ).with_for_update().scalar()
+
 # ── 启动时幂等补列/补索引 ──────────────────────────────────────────────
 # create_all 只会新建“缺失的表”，不会给已存在的旧表加列。历史版本新增过
 # 若干列（slot / identifier / bg_*），老库缺列时任何 SELECT 都会 500。
 # 这里在启动时对已知新增项做一次幂等的 ADD COLUMN / CREATE INDEX，失败仅告警。
 _COLUMN_MIGRATIONS = (
+    ("server_process_sessions", "session_uid",
+     "ALTER TABLE server_process_sessions ADD COLUMN session_uid VARCHAR(64) NULL"),
+    ("server_process_sessions", "device_id",
+     "ALTER TABLE server_process_sessions ADD COLUMN device_id VARCHAR(64) NULL"),
     ("server_save_versions", "slot",
      "ALTER TABLE server_save_versions ADD COLUMN slot INT NULL"),
     ("server_save_games", "identifier",
@@ -64,6 +80,27 @@ _INDEX_MIGRATIONS = (
     ("server_focus_activities", "ix_server_focus_activity_session_start",
      "CREATE INDEX ix_server_focus_activity_session_start "
      "ON server_focus_activities (session_id, focus_start_time)"),
+    ("server_process_sessions", "uix_server_session_uid",
+     "CREATE UNIQUE INDEX uix_server_session_uid "
+     "ON server_process_sessions (session_uid)"),
+    ("server_process_sessions", "ix_server_session_device",
+     "CREATE INDEX ix_server_session_device "
+     "ON server_process_sessions (device_id)"),
+)
+
+_DROP_INDEX_MIGRATIONS = (
+    ("server_process_sessions", "uix_server_session_summary_start"),
+)
+
+_SESSION_UID_BACKFILL = (
+    "UPDATE server_process_sessions "
+    "SET session_uid = REPLACE(UUID(), '-', '') "
+    "WHERE session_uid IS NULL OR session_uid = ''"
+)
+_SESSION_UID_BACKFILL_SQLITE = (
+    "UPDATE server_process_sessions "
+    "SET session_uid = lower(hex(randomblob(16))) "
+    "WHERE session_uid IS NULL OR session_uid = ''"
 )
 
 # 用名称回填 identifier（SUBSTR 在 MySQL/MariaDB 与 SQLite 均可用）
@@ -123,6 +160,16 @@ def ensure_schema(engine=None) -> None:
         except Exception as e:
             logger.warning(f"[ensure_schema] identifier 回填失败：{e}")
 
+    if "server_process_sessions" in tables and "session_uid" in _column_names(
+            inspector, "server_process_sessions"):
+        try:
+            backfill = (_SESSION_UID_BACKFILL_SQLITE
+                        if eng.dialect.name == "sqlite" else _SESSION_UID_BACKFILL)
+            with eng.begin() as conn:
+                conn.execute(text(backfill))
+        except Exception as e:
+            logger.warning(f"[ensure_schema] session_uid 回填失败：{e}")
+
     for table, index, ddl in _INDEX_MIGRATIONS:
         if table not in tables or index in _index_names(inspector, table):
             continue
@@ -132,6 +179,17 @@ def ensure_schema(engine=None) -> None:
             logger.info(f"[ensure_schema] 已补索引 {index}")
         except Exception as e:
             logger.warning(f"[ensure_schema] 补索引 {index} 失败：{e}")
+        inspector = inspect(eng)
+
+    for table, index in _DROP_INDEX_MIGRATIONS:
+        if table not in tables or index not in _index_names(inspector, table):
+            continue
+        try:
+            with eng.begin() as conn:
+                conn.execute(text(f"ALTER TABLE {table} DROP INDEX {index}"))
+            logger.info(f"[ensure_schema] 已删除旧索引 {index}")
+        except Exception as e:
+            logger.warning(f"[ensure_schema] 删除旧索引 {index} 失败：{e}")
         inspector = inspect(eng)
 
 
@@ -151,101 +209,94 @@ logger.info("后端 API 已启动。")
 def sync_sessions_from_client(
     sessions_data: List[schemas.SyncProcessSession],
     db: Session = Depends(database.get_db),
-    current_user: models.User = Depends(auth.get_current_user)
+    current_user: models.User = Depends(auth.get_current_user),
+    x_device_id: Optional[str] = Header(None, alias="X-Device-Id"),
 ):
     if not sessions_data:
-        return {"message": "无新数据需要同步。"}
-        
+        return {"message": "无新数据需要同步。", "accepted": 0, "duplicates": 0}
+    if not isinstance(x_device_id, str):
+        x_device_id = None
+
     try:
+        _lock_user_for_sync(db, current_user.id)
+        affected_app_ids = set()
+        accepted = 0
+        duplicates = 0
 
         for session_dto in sessions_data:
-            #查找或创建WatchedApplication：优先按 uid 匹配，找不到再按 executable_path 兜底（兼容旧数据）
             watched_app = db.query(models.ServerWatchedApplication).filter_by(
                 user_id=current_user.id,
-                uid=session_dto.uid
-            ).first()
+                uid=session_dto.uid,
+            ).with_for_update().first()
             if not watched_app:
                 watched_app = db.query(models.ServerWatchedApplication).filter_by(
                     user_id=current_user.id,
-                    executable_path=session_dto.executable_path
-                ).first()
+                    executable_path=session_dto.executable_path,
+                ).with_for_update().first()
+
             if not watched_app:
                 watched_app = models.ServerWatchedApplication(
                     owner=current_user,
                     uid=session_dto.uid,
                     executable_name=session_dto.executable_name,
-                    executable_path=session_dto.executable_path
+                    executable_path=session_dto.executable_path,
+                    launch_path=session_dto.launch_path,
+                    is_watched=session_dto.is_watched,
+                    is_process_path_different=session_dto.is_process_path_different,
+                    is_path_exist=session_dto.is_path_exist,
+                    launch_with_le=session_dto.launch_with_le,
                 )
                 db.add(watched_app)
                 db.flush()
+            elif not watched_app.uid:
+                watched_app.uid = session_dto.uid
 
-            #更新应用完整元数据
-            watched_app.uid = session_dto.uid
-            watched_app.executable_name = session_dto.executable_name
-            watched_app.executable_path = session_dto.executable_path
-            watched_app.launch_path = session_dto.launch_path
-            watched_app.is_watched = session_dto.is_watched
-            watched_app.is_process_path_different = session_dto.is_process_path_different
-            watched_app.is_path_exist = session_dto.is_path_exist
-            watched_app.launch_with_le = session_dto.launch_with_le
-
-            #锁定并更新或创建AppUsageSummary
             summary = db.query(models.ServerAppUsageSummary).filter_by(
                 application_id=watched_app.id
             ).with_for_update().first()
+            if summary is None:
+                summary = models.ServerAppUsageSummary(application=watched_app)
+                db.add(summary)
+                db.flush()
 
-            #current_session_focus_seconds = sum(act.focus_duration_seconds for act in session_dto.activities)
-            current_session_focus_seconds = session_dto.total_focus_seconds
             start_time = normalize_start_time(session_dto.session_start_time)
             end_time = ensure_aware_dt(session_dto.session_end_time)
 
-            # 幂等去重：业务键 (summary_id, session_start_time)；已存在则整条跳过，
-            # 不新增 session、不累加 summary、不写 activities。
-            # 采用 ±1 秒窗口，兼容历史行可能因库精度产生的四舍五入/截断差异。
-            if summary is not None:
-                existing = db.query(models.ServerProcessSession).filter(
-                    models.ServerProcessSession.summary_id == summary.id,
-                    models.ServerProcessSession.session_start_time >= start_time - timedelta(seconds=1),
-                    models.ServerProcessSession.session_start_time < start_time + timedelta(seconds=1),
-                ).first()
-                if existing is not None:
-                    logger.info(
-                        f"跳过重复会话: summary_id={summary.id}, start={start_time.isoformat()}"
-                    )
-                    continue
+            session_uid = (session_dto.session_uid or "").strip()
+            if not session_uid or len(session_uid) > 64:
+                session_uid = uuid.uuid4().hex
 
-            if not summary:
-                summary = models.ServerAppUsageSummary(
-                    application=watched_app,
-                    first_seen_at=start_time,
-                    last_seen_start_at=start_time,
-                    last_seen_end_at=end_time,
-                    total_lifetime_seconds=session_dto.total_lifetime_seconds,
-                    total_focus_time_seconds=current_session_focus_seconds
-                )
-                db.add(summary)
-                db.flush()
-            else:
-                summary.total_lifetime_seconds += session_dto.total_lifetime_seconds
-                summary.total_focus_time_seconds += current_session_focus_seconds
-                summary.last_seen_start_at = start_time
-                summary.last_seen_end_at = end_time
-                if not summary.first_seen_at or ensure_aware_dt(summary.first_seen_at) > start_time:
-                    summary.first_seen_at = start_time
+            existing = db.query(models.ServerProcessSession).filter(
+                models.ServerProcessSession.session_uid == session_uid
+            ).with_for_update().first()
+            if existing is not None:
+                duplicates += 1
+                continue
 
-            #创建ProcessSession
+            existing = db.query(models.ServerProcessSession).filter(
+                models.ServerProcessSession.summary_id == summary.id,
+                models.ServerProcessSession.session_start_time >= start_time - timedelta(seconds=1),
+                models.ServerProcessSession.session_start_time < start_time + timedelta(seconds=1),
+            ).with_for_update().first()
+            if existing is not None:
+                if not existing.session_uid:
+                    existing.session_uid = session_uid
+                duplicates += 1
+                continue
+
             new_session = models.ServerProcessSession(
                 summary_id=summary.id,
+                session_uid=session_uid,
+                device_id=x_device_id,
                 process_name=session_dto.process_name,
                 session_start_time=start_time,
                 session_end_time=end_time,
                 total_lifetime_seconds=session_dto.total_lifetime_seconds,
-                total_focus_seconds=current_session_focus_seconds
+                total_focus_seconds=session_dto.total_focus_seconds,
             )
             db.add(new_session)
             db.flush()
 
-            #批量创建FocusActivities
             activities_to_add = []
             for activity_data in session_dto.activities:
                 activities_to_add.append(
@@ -254,19 +305,30 @@ def sync_sessions_from_client(
                         window_title=activity_data.window_title,
                         focus_start_time=ensure_aware_dt(activity_data.focus_start_time),
                         focus_end_time=ensure_aware_dt(activity_data.focus_end_time),
-                        focus_duration_seconds=activity_data.focus_duration_seconds
+                        focus_duration_seconds=activity_data.focus_duration_seconds,
                     )
                 )
             if activities_to_add:
                 db.add_all(activities_to_add)
-        
-        #所有循环成功结束后，在 try 块的最后，手动提交整个事务
+                db.flush()
+
+            affected_app_ids.add(watched_app.id)
+            accepted += 1
+
+        if affected_app_ids:
+            activity_rebuild.rebuild_app_activity(db, sorted(affected_app_ids))
+
         db.commit()
-        logger.info(f"用户 {current_user.username} 成功同步了 {len(sessions_data)} 个会话。")
-        return {"message": f"成功同步了 {len(sessions_data)} 个会话。"}
+        logger.info(
+            f"用户 {current_user.username} 同步会话：新增 {accepted}，重复 {duplicates}。"
+        )
+        return {
+            "message": f"成功同步了 {accepted} 个会话。",
+            "accepted": accepted,
+            "duplicates": duplicates,
+        }
 
     except Exception as e:
-        #如果 try块中的任何地方（包括flush）发生异常手动回滚所有更改
         db.rollback()
         logger.error(f"同步过程中发生严重错误，事务已回滚: {e}", exc_info=True)
         raise HTTPException(
@@ -275,47 +337,94 @@ def sync_sessions_from_client(
         )
 
 
+@app.get("/sync/sessions/", response_model=schemas.SyncPullResponse, tags=["Sync"])
+def pull_sessions_from_server(
+    afterId: int = 0,
+    limit: int = 200,
+    db: Session = Depends(database.get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+    x_device_id: Optional[str] = Header(None, alias="X-Device-Id"),
+):
+    limit = max(1, min(int(limit), 500))
+    base = db.query(models.ServerProcessSession).join(
+        models.ServerAppUsageSummary,
+        models.ServerProcessSession.summary_id == models.ServerAppUsageSummary.id,
+    ).join(
+        models.ServerWatchedApplication,
+        models.ServerAppUsageSummary.application_id == models.ServerWatchedApplication.id,
+    ).filter(models.ServerWatchedApplication.user_id == current_user.id)
+
+    server_max_cursor = db.query(
+        func.max(models.ServerProcessSession.id)
+    ).join(
+        models.ServerAppUsageSummary,
+        models.ServerProcessSession.summary_id == models.ServerAppUsageSummary.id,
+    ).join(
+        models.ServerWatchedApplication,
+        models.ServerAppUsageSummary.application_id == models.ServerWatchedApplication.id,
+    ).filter(models.ServerWatchedApplication.user_id == current_user.id).scalar() or 0
+
+    rows = base.filter(
+        models.ServerProcessSession.id > afterId
+    ).order_by(models.ServerProcessSession.id.asc()).limit(limit).all()
+
+    sessions = []
+    for row in rows:
+        app = row.summary.application
+        activities = sorted(
+            row.activities,
+            key=lambda a: (a.focus_start_time.isoformat() if a.focus_start_time else "", a.id),
+        )
+        sessions.append(schemas.SyncedSession(
+            server_id=row.id,
+            session_uid=row.session_uid or f"legacy-{row.id}",
+            device_id=row.device_id,
+            uid=app.uid or "",
+            executable_name=app.executable_name,
+            executable_path=app.executable_path,
+            launch_path=app.launch_path,
+            is_watched=app.is_watched,
+            is_process_path_different=app.is_process_path_different,
+            is_path_exist=app.is_path_exist,
+            launch_with_le=app.launch_with_le,
+            process_name=row.process_name,
+            session_start_time=row.session_start_time,
+            session_end_time=row.session_end_time,
+            total_lifetime_seconds=row.total_lifetime_seconds,
+            total_focus_seconds=row.total_focus_seconds,
+            activities=[
+                schemas.SyncFocusActivity(
+                    window_title=a.window_title or "",
+                    focus_start_time=a.focus_start_time,
+                    focus_end_time=a.focus_end_time,
+                    focus_duration_seconds=a.focus_duration_seconds,
+                )
+                for a in activities
+            ],
+        ))
+
+    next_cursor = rows[-1].id if rows else afterId
+    return schemas.SyncPullResponse(
+        sessions=sessions,
+        next_cursor=next_cursor,
+        server_max_cursor=server_max_cursor,
+        has_more=next_cursor < server_max_cursor,
+    )
+
+
 #每日统计同步接口
 @app.post("/sync/daily/", status_code=status.HTTP_201_CREATED, tags=["Sync"])
 def sync_daily_from_client(
     daily_data: List[schemas.SyncAppDailyUsage],
-    db: Session = Depends(database.get_db),
-    current_user: models.User = Depends(auth.get_current_user)
+    current_user: models.User = Depends(auth.get_current_user),
 ):
     if not daily_data:
         return {"message": "无每日数据需要同步。"}
-    try:
-        for d in daily_data:
-            watched_app = db.query(models.ServerWatchedApplication).filter_by(
-                user_id=current_user.id,
-                uid=d.uid
-            ).first()
-            if not watched_app:
-                continue
-            existing = db.query(models.ServerAppDailyUsage).filter_by(
-                application_id=watched_app.id,
-                date=d.date
-            ).first()
-            if existing:
-                existing.lifetime_seconds = d.lifetime_seconds
-                existing.focus_seconds = d.focus_seconds
-            else:
-                db.add(models.ServerAppDailyUsage(
-                    application_id=watched_app.id,
-                    date=d.date,
-                    lifetime_seconds=d.lifetime_seconds,
-                    focus_seconds=d.focus_seconds
-                ))
-        db.commit()
-        logger.info(f"用户 {current_user.username} 成功同步了 {len(daily_data)} 条每日统计。")
-        return {"message": f"成功同步了 {len(daily_data)} 条每日统计。"}
-    except Exception as e:
-        db.rollback()
-        logger.error(f"每日统计同步失败，事务已回滚: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"每日同步失败，服务器内部错误: {str(e)}"
-        )
+    logger.info(
+        f"用户 {current_user.username} 上传了 {len(daily_data)} 条每日统计；"
+        "服务端已改为按会话重算，忽略客户端数值。"
+    )
+    return {"message": "每日统计已由会话数据自动重算。"}
 
 
 # 为客户端程序提供获取令牌的API

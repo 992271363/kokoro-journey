@@ -64,12 +64,14 @@ class ServerAppUsageSummary(Base):
 class ServerProcessSession(Base):
     __tablename__ = 'server_process_sessions'
     __table_args__ = (
-        UniqueConstraint('summary_id', 'session_start_time',
-                         name='uix_server_session_summary_start'),
-        # 分析查询：closes 按结束时间分桶 / 过滤（start 已由上面的唯一约束覆盖）
+        UniqueConstraint('session_uid', name='uix_server_session_uid'),
         Index('ix_server_session_summary_end', 'summary_id', 'session_end_time'),
+        Index('ix_server_session_device', 'device_id'),
     )
     id = Column(Integer, primary_key=True)
+
+    session_uid = Column(String(64), nullable=True)
+    device_id = Column(String(64), nullable=True)
 
     # 外键：关联到总账
     summary_id = Column(Integer, ForeignKey('server_app_usage_summary.id'), nullable=False, index=True)

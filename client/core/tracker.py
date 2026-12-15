@@ -1,15 +1,20 @@
 import datetime
 from sqlalchemy.orm import Session
 from db.models import (WatchedApplication, AppUsageSummary,
-                            ProcessSession, FocusActivity, AppDailyUsage, AppGroup)
-from util.path import normalize_exe_path
+                            ProcessSession, FocusActivity, AppGroup)
+from core.daily_rebuild import rebuild_app_usage
+from util.device import get_device_id
+from util.path import app_paths_exist, normalize_exe_path
 
 
-def add_or_get_watched_app(db: Session, executable_path: str, executable_name: str):
+def add_or_get_watched_app(db: Session, executable_path: str, executable_name: str,
+                           commit: bool = True):
     """
     检查一个应用是否已被监视。
     如果未监视，创建新记录；如果已存在，恢复监视并返回。
     同时保证每个应用都有一条 AppUsageSummary。
+
+    commit=False 时只 flush，由调用方统一提交；用于合并导入等需要原子性的场景。
     """
     executable_path = normalize_exe_path(executable_path)
 
@@ -24,6 +29,10 @@ def add_or_get_watched_app(db: Session, executable_path: str, executable_name: s
         watched_app.is_watched = True
         if not watched_app.launch_path:
             watched_app.launch_path = executable_path
+        if watched_app.created_at is None:
+            watched_app.created_at = datetime.datetime.now()
+        watched_app.is_path_exist = app_paths_exist(
+            watched_app.executable_path, watched_app.launch_path)
 
         summary = db.query(AppUsageSummary).filter(
             AppUsageSummary.application_id == watched_app.id
@@ -34,15 +43,20 @@ def add_or_get_watched_app(db: Session, executable_path: str, executable_name: s
             )
             db.add(summary)
 
-        db.commit()
-        db.refresh(watched_app)
+        if commit:
+            db.commit()
+            db.refresh(watched_app)
+        else:
+            db.flush()
         return watched_app
 
     new_watched_app = WatchedApplication(
         executable_name=executable_name,
         executable_path=executable_path,
         launch_path=executable_path,
+        created_at=datetime.datetime.now(),
         is_watched=True,
+        is_path_exist=app_paths_exist(executable_path, executable_path),
     )
     db.add(new_watched_app)
     db.flush()
@@ -51,9 +65,11 @@ def add_or_get_watched_app(db: Session, executable_path: str, executable_name: s
         application_id=new_watched_app.id,
     )
     db.add(summary)
+    db.flush()
 
-    db.commit()
-    db.refresh(new_watched_app)
+    if commit:
+        db.commit()
+        db.refresh(new_watched_app)
     return new_watched_app
 
 
@@ -76,6 +92,20 @@ def record_process_session(
 
     # 1. 获取或创建应用，并确保应用有 summary
     watched_app = add_or_get_watched_app(db, executable_path, executable_name)
+
+    existing = (
+        db.query(ProcessSession)
+        .join(AppUsageSummary)
+        .filter(
+            AppUsageSummary.application_id == watched_app.id,
+            ProcessSession.session_start_time == start_time,
+            ProcessSession.session_end_time == end_time,
+        )
+        .first()
+    )
+    if existing is not None:
+        print(f"[Tracking Service] 会话已存在，跳过重复写入: {executable_name}")
+        return existing
 
     summary = db.query(AppUsageSummary).filter(
         AppUsageSummary.application_id == watched_app.id
@@ -100,6 +130,7 @@ def record_process_session(
     # 3. 创建一条新的"会话"记录 (ProcessSession)
     new_session = ProcessSession(
         summary=summary,
+        origin_device_id=get_device_id(),
         process_name=executable_name,
         session_start_time=start_time,
         session_end_time=end_time,
@@ -127,63 +158,16 @@ def record_process_session(
                 db.add(activity)
                 print(f"[Tracking Service]     - 焦点活动: '{iv['window_title']}' ({focus_seconds_int}s)")
 
-    # 5. 更新总账 (AppUsageSummary)
-    summary.total_lifetime_seconds = (summary.total_lifetime_seconds or 0) + total_lifetime
-    summary.total_focus_time_seconds = (summary.total_focus_time_seconds or 0) + total_focus_time
-    if not summary.first_seen_at:
-        summary.first_seen_at = start_time
-    summary.last_seen_start_at = start_time
-    summary.last_seen_end_at = end_time
+    affected_dates = set()
+    day = start_time.date()
+    while day <= end_time.date():
+        affected_dates.add(day)
+        day += datetime.timedelta(days=1)
 
-    print(f"[Tracking Service] -> 正在更新总账: lifetime +{total_lifetime}s, focus +{total_focus_time}s")
-
-    # 6. 更新每日统计 (AppDailyUsage)，支持跨午夜分片
-    date_lifetime_map = {}
-    cur = start_time
-    while cur.date() < end_time.date():
-        next_midnight = cur.replace(hour=0, minute=0, second=0, microsecond=0) + datetime.timedelta(days=1)
-        chunk = (next_midnight - cur).total_seconds()
-        if chunk > 0:
-            date_lifetime_map[cur.date()] = date_lifetime_map.get(cur.date(), 0) + round(chunk)
-        cur = next_midnight
-    remaining = (end_time - cur).total_seconds()
-    if remaining > 0:
-        date_lifetime_map[cur.date()] = date_lifetime_map.get(cur.date(), 0) + round(remaining)
-
-    for usage_date, date_lifetime in date_lifetime_map.items():
-        date_focus = round(total_focus_time * (date_lifetime / total_lifetime)) if total_lifetime > 0 else 0
-        daily = db.query(AppDailyUsage).filter(
-            AppDailyUsage.application_id == watched_app.id,
-            AppDailyUsage.date == usage_date,
-        ).first()
-        if not daily:
-            daily = AppDailyUsage(
-                application_id=watched_app.id,
-                date=usage_date,
-            )
-            db.add(daily)
-        daily.lifetime_seconds = (daily.lifetime_seconds or 0) + date_lifetime
-        daily.focus_seconds = (daily.focus_seconds or 0) + date_focus
-        print(f"[Tracking Service] -> 更新每日统计: {usage_date} lifetime +{date_lifetime}s, focus +{date_focus}s")
-
-    if not date_lifetime_map:
-        usage_date = start_time.date()
-        daily = db.query(AppDailyUsage).filter(
-            AppDailyUsage.application_id == watched_app.id,
-            AppDailyUsage.date == usage_date,
-        ).first()
-        if not daily:
-            daily = AppDailyUsage(
-                application_id=watched_app.id,
-                date=usage_date,
-            )
-            db.add(daily)
-        daily.lifetime_seconds = (daily.lifetime_seconds or 0) + total_lifetime
-        daily.focus_seconds = (daily.focus_seconds or 0) + total_focus_time
-        print(f"[Tracking Service] -> 更新每日统计: {usage_date} lifetime +{total_lifetime}s, focus +{total_focus_time}s")
-
-    # 7. 提交所有更改
+    # 5. 派生统计统一重算（区间并集，避免与其它设备重叠时重复累计）
     try:
+        db.flush()
+        rebuild_app_usage(db, [watched_app.id], dates=sorted(affected_dates))
         db.commit()
         print(f"[Tracking Service] 数据库更新成功！")
         try:

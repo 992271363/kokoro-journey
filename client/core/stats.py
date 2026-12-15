@@ -107,9 +107,9 @@ def _clip_into_day_buckets(
 
 def _union_seconds(intervals: List[Tuple[datetime, datetime]]) -> int:
     """区间并集总秒数：排序后线性扫描，自动剔除重叠部分。"""
+    intervals = sorted((start, end) for start, end in intervals if end > start)
     if not intervals:
         return 0
-    intervals = sorted(intervals)
     total = 0.0
     cur_start, cur_end = intervals[0]
     for start, end in intervals[1:]:

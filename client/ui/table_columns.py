@@ -19,7 +19,7 @@ class ColumnSpec:
     sortable: bool = True
     default_visible: bool = False
     width: int = 90
-    resize: str = "contents"        # contents | interactive | fixed
+    resize: str = "contents"        # contents | interactive | fixed | stretch
     reserved: bool = False          # 仅预留：本轮只作为属性/列位
     header: Optional[str] = None    # 表头显示文字；None 表示用 title
 
@@ -28,18 +28,19 @@ class ColumnSpec:
 
 
 COLUMN_LIST: List[ColumnSpec] = [
-    ColumnSpec("status", "状态", "status", default_visible=True, width=46,
+    ColumnSpec("status", "状态", "status", default_visible=True, width=36,
                resize="fixed", header=""),
     ColumnSpec("icon", "图标", "icon", sortable=False, default_visible=True,
                width=34, resize="fixed", header=""),
-    ColumnSpec("name", "名称", "text", default_visible=True, width=200,
-               resize="interactive"),
-    ColumnSpec("session_focus", "本次焦点", "number", default_visible=True, width=90),
-    ColumnSpec("session_lifetime", "本次运行", "number", default_visible=True, width=90),
-    ColumnSpec("last_started_at", "最后启动", "time", default_visible=True, width=140),
-    ColumnSpec("first_seen_at", "首次启动", "time", default_visible=True, width=140),
-    ColumnSpec("total_focus", "总焦点时长", "number", default_visible=True, width=100),
-    ColumnSpec("total_lifetime", "总运行时长", "number", default_visible=True, width=100),
+    ColumnSpec("name", "名称", "text", default_visible=True, width=220,
+               resize="stretch"),
+    ColumnSpec("session_focus", "本次专注", "number", default_visible=True, width=88),
+    ColumnSpec("session_lifetime", "本次时长", "number", default_visible=True, width=88),
+    ColumnSpec("last_started_at", "最近启动", "time", default_visible=True, width=130),
+    ColumnSpec("first_seen_at", "首次发现", "time", width=140),
+    ColumnSpec("added_date", "添加日期", "time", default_visible=True, width=140),
+    ColumnSpec("total_focus", "总专注时长", "number", default_visible=True, width=96),
+    ColumnSpec("total_lifetime", "总运行时长", "number", width=100),
     ColumnSpec("exe_name", "EXE 名称", "text", width=140),
     ColumnSpec("exe_path", "追踪进程路径", "text", width=260),
     ColumnSpec("launch_path", "启动路径", "text", width=260),
@@ -77,6 +78,7 @@ SETTING_VISIBLE = "tableColumnsVisible"
 SETTING_SORT_ID = "tableSortId"
 SETTING_SORT_ORDER = "tableSortOrder"
 SETTING_MIGRATED = "tableColumnsMigrated"
+SETTING_ADDED_DATE_MIGRATED = "tableColumnsAddedDateMigrated"
 
 
 def is_known(cid: str) -> bool:
@@ -139,6 +141,20 @@ def migrate_legacy_prefs(settings) -> None:
     settings.set(SETTING_MIGRATED, True)
 
 
+def migrate_added_date_visible(settings) -> None:
+    """老用户已有自定义可见列时，把新列“添加日期”补进去一次。"""
+    if settings is None or settings.get(SETTING_ADDED_DATE_MIGRATED):
+        return
+    order = load_order(settings)
+    visible = settings.get(SETTING_VISIBLE)
+    if isinstance(visible, list):
+        merged = sanitize_visible(visible, order)
+        if "added_date" not in merged:
+            merged.append("added_date")
+            settings.set(SETTING_VISIBLE, merged)
+    settings.set(SETTING_ADDED_DATE_MIGRATED, True)
+
+
 # ---------------- 展示与搜索（纯函数，表格与搜索共用） ----------------
 
 def _stem(name: Optional[str]) -> str:
@@ -161,6 +177,7 @@ def search_texts(app) -> List[str]:
         getattr(app, "launch_path", "") or "",
         getattr(app, "last_start_at", "") or "",
         getattr(app, "first_seen_at", "") or "",
+        getattr(app, "added_at", "") or "",
         getattr(app, "last_ended_at", "") or "",
         "用 Locale Emulator" if getattr(app, "launch_with_le", False) else "",
         "是否监视" if getattr(app, "is_watched", True) else "",

@@ -27,7 +27,9 @@ from ui.transfer import DataTransferDialog
 from ui.widgets import StyledSizeGrip, ChineseMenuLineEdit
 from ui.picker import PickOverlay, PickButton
 from ui.float_window import FloatWindow
-from ui.theme import is_dark_theme
+from ui.shell import Sidebar, TopBar
+from ui.tokens import palette_for
+from ui.theme import apply_theme, is_dark_theme, resolve_ui_style
 from ui import table_columns as tc
 from util.search import make_search_keywords, matches_search_keywords
 from util.shutdown import wait_for_thread
@@ -59,7 +61,7 @@ class GroupChipButton(QPushButton):
         self._win = window
         self._drag_start = None
         self.setCheckable(True)
-        self.setFixedHeight(40)
+        self.setFixedHeight(30)
         self.setProperty("group_btn", True)
         self.setProperty("group_chip", True)
         self.setProperty("group_id", group_id)
@@ -135,7 +137,12 @@ from ui.login import LoginDialog
 from ui.stats import StatsDialog
 from ui.analysis import AnalysisDialog
 from ui.ai_review import AiReviewDialog
-from core.monitor import retry_failed_sessions, get_failed_queue_count
+from core.monitor import (
+    retry_failed_sessions,
+    get_failed_queue_count,
+    get_dead_letter_count,
+    restore_dead_letter_sessions,
+)
 
 
 def _themed_icon(svg_path, color):
@@ -176,6 +183,12 @@ def _toolbar_qss(is_dark: bool = False) -> str:
             max-height: 48px;
             padding: 0 8px;
             margin: 0;
+        }}
+
+        QToolBar QPushButton[group_btn="true"] {{
+            min-height: 30px;
+            max-height: 30px;
+            padding: 4px 6px;
         }}
 
         QToolBar QLineEdit {{
@@ -243,115 +256,133 @@ class Mywindow(QMainWindow):
         self.setMinimumSize(800, 600)
         self._spacers = []
 
-        central = QWidget(self)
-        self.setCentralWidget(central)
-        main_layout = QVBoxLayout(central)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-
-# ---- 工具栏 ----
-        toolbar = _NoContextToolBar()
-        self._toolbar = toolbar
-        toolbar.setMovable(False)
-        toolbar.setFloatable(False)
-        toolbar.setIconSize(QSize(27, 27))
-        toolbar.setToolButtonStyle(Qt.ToolButtonTextOnly)
-        toolbar.layout().setSpacing(1)
-        toolbar.setStyleSheet(_toolbar_qss(False))
-        toolbar.setMinimumHeight(64)
-        toolbar.layout().setAlignment(Qt.AlignVCenter)
-        
         if getattr(sys, 'frozen', False):
             self._base = getattr(sys, '_MEIPASS', os.path.dirname(sys.executable))
         else:
             self._base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         base = self._base
-
         self._app_icon = QIcon(os.path.join(base, "icons", "icon.ico"))
         self._idle_icon = QIcon(os.path.join(base, "icons", "tray_idle.ico"))
         self.setWindowIcon(self._app_icon)
 
-        self.btn_monitor_toggle = QPushButton("暂停监控")
-        self.btn_monitor_toggle.setToolTip("暂停/恢复全局监控")
-        self.btn_monitor_toggle.setFixedHeight(48)
-        toolbar.addWidget(self.btn_monitor_toggle)
-        toolbar.addWidget(self._add_spacer(3))
-
-        self.pushButton_procs = QPushButton("添加进程")
-        self.pushButton_procs.setToolTip("从本地选择一个程序添加到监控列表")
-        self.pushButton_procs.setFixedHeight(48)
-        toolbar.addWidget(self.pushButton_procs)
-        toolbar.addWidget(self._add_spacer(3))
-
-        self.btn_crosshair = PickButton("拾取窗口")
-        self.btn_crosshair.setToolTip("按住后拖动到目标窗口上松开，自动添加监控")
-        self.btn_crosshair.setProperty("crosshair", True)
-        self.btn_crosshair.setFixedHeight(48)
-
-        crosshair_path = os.path.join(base, "icons", "crosshair.svg")
-        self.btn_crosshair.setIcon(_themed_icon(crosshair_path, "#16a34a"))
-        self.btn_crosshair.setIconSize(QSize(27, 27))
-
-        toolbar.addWidget(self.btn_crosshair)
-        #toolbar.addWidget(self._add_spacer(3))
-        toolbar.addSeparator()
-
-        # ---- 分组筛选按钮 ----
+        self._settings = Settings()
         self._current_group_id = None
-        self.group_buttons = QButtonGroup(self)
-        self.group_buttons.setExclusive(True)
-        self._group_btn_container = QWidget()
-        self._group_btn_layout = QHBoxLayout(self._group_btn_container)
-        self._group_btn_layout.setContentsMargins(0, 0, 0, 0)
-        self._group_btn_layout.setSpacing(2)
-        self._group_btn_container.setContextMenuPolicy(Qt.CustomContextMenu)
-        self._group_btn_container.customContextMenuRequested.connect(self._on_group_context_menu)
-        toolbar.addWidget(self._group_btn_container)
-        toolbar.addWidget(self._add_spacer(3))
-        self._rebuild_group_buttons()
-        self.group_buttons.buttonClicked.connect(self._on_group_changed)
-        QTimer.singleShot(0, self._schedule_toolbar_relayout)
+        self._spacers = []
+        self._is_closing = False
+        self._overlay = None
+        self._ui_style = resolve_ui_style()
+        self._ui_actions = []
+        self._create_actions()
+        self._build_account_menu()
+        self._build_ui()
 
-        self.search_edit = ToolbarSearchEdit()
-        self.search_edit.setPlaceholderText("搜索名称...")
-        self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMinimumWidth(60)
-        self.search_edit.setFixedHeight(48)
-        self.search_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.search_edit.setToolTip("按应用名称或路径搜索，支持多个关键词")
-        self.search_edit.setProperty("search", True)
-        toolbar.addWidget(self.search_edit)
-        toolbar.addWidget(self._add_spacer(3))
+        # ---- 状态 ----
+        self.token = None
+        self.username = None
+        self._right_click_blocker = PickRightClickBlocker(self)
+        self._right_click_blocker.right_cancel_requested.connect(
+            self._request_pick_cancel_by_right
+        )
 
-        self.btn_stats = QPushButton("统计")
-        self.btn_stats.setToolTip("查看应用使用时长统计")
-        self.btn_stats.setFixedHeight(48)
-        toolbar.addWidget(self.btn_stats)
-        toolbar.addWidget(self._add_spacer(3))
+        # ---- 组装子模块 ----
+        self._setup_table_manager()
+        # Ctrl+滚轮 缩放：焦点在主窗口内任意控件上都生效，弹窗打开时不触发
+        self._zoom_wheel_accum = 0
+        QApplication.instance().installEventFilter(self)
 
-        self.btn_analysis = QPushButton("分析")
-        self.btn_analysis.setToolTip("时段分布 / 热力图 / 画像 / 对比")
-        self.btn_analysis.setFixedHeight(48)
-        toolbar.addWidget(self.btn_analysis)
-        toolbar.addWidget(self._add_spacer(3))
+        self.monitor_controller = MonitorController(self)
+        self.monitor_controller.status_updated.connect(self.table_manager.update_status)
+        self.monitor_controller.session_finished.connect(self._on_session_finished)
+        self.monitor_controller.session_save_failed.connect(self._on_session_save_failed)
+        self.monitor_controller.user_went_idle.connect(self._on_user_went_idle)
+        self.monitor_controller.user_came_back.connect(self._on_user_came_back)
 
-        self.btn_ai = QPushButton("AI 评价")
-        self.btn_ai.setToolTip("让 AI 点评你的使用习惯与常用软件")
-        self.btn_ai.setFixedHeight(48)
-        toolbar.addWidget(self.btn_ai)
-        toolbar.addWidget(self._add_spacer(3))
+        self.sync_controller = SyncController(
+            token_provider=lambda: self.token,
+            username_provider=lambda: self.username,
+            parent=self,
+        )
+        self.sync_controller.status_updated.connect(self.update_status_bar)
+        self.sync_controller.auth_expired.connect(self._on_sync_auth_expired)
 
-        # ---- 账号入口：账号按钮 + 下拉菜单（登录/未登录共用）----
-        self.account_button = QPushButton("登录")
-        self.account_button.setObjectName("account_button")
-        self.account_button.setFixedHeight(48)
-        self.account_button.setCursor(Qt.PointingHandCursor)
-        self.account_button.setToolTip("账号与云存档")
-        self.account_button.setProperty("logged", False)
-        self.account_button.clicked.connect(self._on_account_clicked)
-        toolbar.addWidget(self.account_button)
-        toolbar.addWidget(self._add_spacer(3))
+        # 失败会话重试定时器（每 30 秒检查一次）
+        self._retry_timer = QTimer(self)
+        self._retry_timer.setInterval(30_000)
+        self._retry_timer.timeout.connect(self._retry_failed_sessions)
+        self._retry_timer.start()
 
+        # 搜索框防抖：连续输入时只在停顿后过滤一次，避免每按一键扫描全表。
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._apply_table_search)
+
+        # ---- 系统托盘 ----
+        self._setup_tray_icon()
+        self._setup_float_window()
+
+        # ---- 运行统计 ----
+        self._app_start_time = datetime.datetime.now()
+
+        # ---- 启动 ----
+        self.statusBar().setSizeGripEnabled(False)
+        version_label = QLabel(VERSION)
+        version_label.setProperty("role", "muted")
+        version_label.setStyleSheet("font-size: 11px; color: #cbd5e1;")
+        self._version_label = version_label
+        self.statusBar().addPermanentWidget(version_label)
+        self._size_grip = StyledSizeGrip(self.statusBar())
+        self.statusBar().addPermanentWidget(self._size_grip)
+        self._update_version_label_margin()
+        self._refresh_toolbar_icons()
+        self.statusBar().showMessage("系统就绪，正在初始化...", 3000)
+
+        self._refresh_table()
+        # 表头/列/缩放/主题全部初始化后再首次显示窗口。
+        # 最大化/全屏启动时若提前 show，自定义表头会在窗口已可见后挂载，
+        # 导致表头高度未重算而整行不可见，直到切主题触发重绘。
+        self._restore_window_state()
+        self.monitor_controller.start(AppRepository.get_watched_apps_info())
+        self.sync_controller.start()
+        QTimer.singleShot(0, self._try_auto_login)
+
+        # 读取监控开关状态
+        if not self._settings.get("monitorEnabled", True):
+            self.monitor_controller.pause()
+            self._set_monitor_visual(True)
+            self.statusBar().showMessage("监控已暂停")
+
+    def _create_actions(self):
+        def add(name, text, slot, shortcut=None):
+            action = QAction(text, self)
+            if shortcut:
+                action.setShortcut(QKeySequence(shortcut))
+            action.triggered.connect(slot)
+            self.addAction(action)
+            setattr(self, name, action)
+            self._ui_actions.append(action)
+            return action
+
+        add("act_add_app", "添加监控应用…", self.open_add_app_dialog, "Ctrl+N")
+        add("act_pick_window", "拾取窗口", self.start_pick_window)
+        add("act_stats", "统计", self.open_stats, "Ctrl+T")
+        add("act_analysis", "分析", self.open_analysis, "Ctrl+Shift+T")
+        add("act_ai", "AI 评价", self.open_ai_review)
+        add("act_groups", "分组管理…", self._open_group_dialog)
+        add("act_zoom_dialog", "调整缩放…", lambda: ZoomDialog(self, self).exec())
+        add("act_zoom_in", "放大列表（Ctrl + =）", lambda: self._change_table_zoom(1))
+        add("act_zoom_out", "缩小列表（Ctrl + -）", lambda: self._change_table_zoom(-1))
+        add("act_zoom_reset", "重置缩放（Ctrl + 0）", self._reset_table_zoom)
+        add("act_monitor_toggle", "暂停·恢复监控", self._toggle_monitor)
+        add("act_settings", "设置…", self.open_settings_dialog)
+        add("act_cloud", "云存档…", self.open_personal_center)
+        add("act_transfer", "数据转移…", lambda: DataTransferDialog(self).exec())
+        add("act_clear_failed", "清除失败队列", self._on_clear_failed_queue)
+        add("act_restore_dead", "恢复死信会话", self._on_restore_dead_letters)
+        add("act_about", "关于", self._show_about)
+        add("act_exit", "退出", self.close, "Ctrl+Q")
+
+    def _build_account_menu(self):
         self._account_menu = QMenu(self)
         self.act_cloud_save = self._account_menu.addAction("云存档…")
         self.act_cloud_save.triggered.connect(self.open_personal_center)
@@ -362,93 +393,59 @@ class Mywindow(QMainWindow):
         self.act_logout = self._account_menu.addAction("退出登录")
         self.act_logout.triggered.connect(self._logout)
 
-        self.settings_button = QPushButton()
-        self.settings_button.setToolTip("设置")
+    def _build_ui(self):
+        old = self.centralWidget()
+        if old is not None:
+            self.takeCentralWidget()
+            old.deleteLater()
+        for toolbar in self.findChildren(QToolBar):
+            self.removeToolBar(toolbar)
+            toolbar.deleteLater()
+        self._spacers.clear()
+        self.menuBar().clear()
 
-        gear_path = os.path.join(base, "icons", "gear.svg")
-        self.settings_button.setIcon(_themed_icon(gear_path, "#475569"))
-        self.settings_button.setProperty("settings", True)
-        self.settings_button.setFixedSize(48, 48)
-        self.settings_button.setIconSize(QSize(27, 27))
+        for name in (
+            "sidebar", "topbar", "_pages", "_apps_page", "_filter_bar",
+            "_table_container", "tableWidget", "_empty_page", "_empty_icon",
+            "_empty_title", "_empty_hint", "_empty_add_btn", "_table_stack",
+            "_toolbar", "_stats_page", "_analysis_page", "_more_menu",
+            "_table_shadow", "_group_btn_container", "_group_btn_layout",
+            "group_buttons", "_btn_group_all", "_btn_group_overflow",
+            "_btn_manage", "_hidden_group_buttons", "search_edit",
+            "pushButton_procs", "btn_crosshair", "btn_monitor_toggle",
+            "account_button", "settings_button", "btn_stats", "btn_analysis",
+            "btn_ai",
+        ):
+            if hasattr(self, name):
+                obj = getattr(self, name)
+                if name in ("_more_menu", "_table_shadow", "group_buttons"):
+                    obj.deleteLater()
+                delattr(self, name)
 
-        toolbar.addWidget(self.settings_button)
+        if self._ui_style == "classic":
+            self._build_classic_ui()
+        else:
+            self._build_modern_ui()
 
-        # ---- 菜单栏 ----
-        mb = self.menuBar()
-        fm = mb.addMenu("文件")
-        a = QAction("添加监控应用…", self)
-        a.setShortcut(QKeySequence("Ctrl+N"))
-        a.triggered.connect(self.open_add_app_dialog)
-        fm.addAction(a)
-        a = QAction("拾取窗口", self)
-        a.triggered.connect(self.start_pick_window)
-        fm.addAction(a)
-        fm.addSeparator()
-        a = QAction("退出", self)
-        a.setShortcut(QKeySequence("Ctrl+Q"))
-        a.triggered.connect(self.close)
-        fm.addAction(a)
-        vm = mb.addMenu("视图")
-        a = QAction("统计", self)
-        a.setShortcut(QKeySequence("Ctrl+T"))
-        a.triggered.connect(self.open_stats)
-        vm.addAction(a)
-        a = QAction("分析", self)
-        a.setShortcut(QKeySequence("Ctrl+Shift+T"))
-        a.triggered.connect(self.open_analysis)
-        vm.addAction(a)
-        a = QAction("AI 评价", self)
-        a.triggered.connect(self.open_ai_review)
-        vm.addAction(a)
-        a = QAction("分组管理…", self)
-        a.triggered.connect(self._open_group_dialog)
-        vm.addAction(a)
-        a = QAction("调整缩放…", self)
-        a.triggered.connect(lambda: ZoomDialog(self, self).exec())
-        vm.addAction(a)
-        a = QAction("放大列表（Ctrl + =）", self)
-        a.triggered.connect(lambda: self._change_table_zoom(1))
-        vm.addAction(a)
-        a = QAction("缩小列表（Ctrl + -）", self)
-        a.triggered.connect(lambda: self._change_table_zoom(-1))
-        vm.addAction(a)
-        a = QAction("重置缩放（Ctrl + 0）", self)
-        a.triggered.connect(self._reset_table_zoom)
-        vm.addAction(a)
-        tm = mb.addMenu("工具")
-        a = QAction("暂停·恢复监控", self)
-        a.triggered.connect(self._toggle_monitor)
-        tm.addAction(a)
-        tm.addSeparator()
-        a = QAction("设置…", self)
-        a.triggered.connect(self.open_settings_dialog)
-        tm.addAction(a)
-        a = QAction("云存档…", self)
-        a.triggered.connect(self.open_personal_center)
-        tm.addAction(a)
-        a = QAction("数据转移…", self)
-        a.triggered.connect(lambda: DataTransferDialog(self).exec())
-        tm.addAction(a)
-        a = QAction("清除失败队列", self)
-        a.triggered.connect(self._on_clear_failed_queue)
-        tm.addAction(a)
-        hm = mb.addMenu("帮助")
-        a = QAction("关于", self)
-        a.triggered.connect(self._show_about)
-        hm.addAction(a)
+    def _setup_table_manager(self):
+        self.table_manager = AppTableManager(self.tableWidget, self, self._settings)
+        self.table_manager.detail_requested.connect(self._on_detail_requested)
+        self.table_manager.launch_requested.connect(self._on_launch_requested)
+        self.table_manager.watch_toggled_requested.connect(self._on_watch_toggled)
+        self.table_manager.hard_delete_requested.connect(self._on_hard_delete_requested)
+        self.table_manager.table_width_hint.connect(self._adjust_window_width)
+        self.table_manager.columns_changed.connect(self._apply_table_search)
+        self._apply_table_zoom_from_settings()
 
-        self.addToolBar(toolbar)
-
-        # ---- 表格 ----
-        self._table_container = QWidget()
-        self._table_container.setObjectName("content_well")
-        table_layout = QVBoxLayout(self._table_container)
-        table_layout.setContentsMargins(16, 12, 16, 18)
+    def _build_table_content(self, margins):
+        container = QWidget()
+        container.setObjectName("content_well")
+        table_layout = QVBoxLayout(container)
+        table_layout.setContentsMargins(*margins)
         table_layout.setSpacing(0)
 
         self.tableWidget = QTableWidget()
 
-        # 空状态页（无应用 / 筛选无结果）
         self._empty_page = QWidget()
         empty_layout = QVBoxLayout(self._empty_page)
         empty_layout.setContentsMargins(0, 0, 0, 0)
@@ -477,98 +474,237 @@ class Mywindow(QMainWindow):
         self._table_stack.addWidget(self.tableWidget)
         self._table_stack.addWidget(self._empty_page)
         table_layout.addWidget(self._table_stack, stretch=1)
-        main_layout.addWidget(self._table_container, stretch=1)
+        self._table_container = container
+        return container
 
-        # ---- 状态 ----
-        self.token = None
-        self.username = None
-        self._is_closing = False
-        self._overlay = None
-        self._settings = Settings()
-        self._restore_window_state()
-        self._right_click_blocker = PickRightClickBlocker(self)
-        self._right_click_blocker.right_cancel_requested.connect(
-            self._request_pick_cancel_by_right
-        )
+    def _build_modern_ui(self):
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        root_layout = QHBoxLayout(central)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
 
-        # ---- 组装子模块 ----
-        self.table_manager = AppTableManager(self.tableWidget, self, self._settings)
-        self.table_manager.detail_requested.connect(self._on_detail_requested)
-        self.table_manager.launch_requested.connect(self._on_launch_requested)
-        self.table_manager.watch_toggled_requested.connect(self._on_watch_toggled)
-        self.table_manager.hard_delete_requested.connect(self._on_hard_delete_requested)
-        self.table_manager.table_width_hint.connect(self._adjust_window_width)
-        self.table_manager.columns_changed.connect(self._apply_table_search)
-        self._apply_table_zoom_from_settings()
-        # Ctrl+滚轮 缩放：焦点在主窗口内任意控件上都生效，弹窗打开时不触发
-        self._zoom_wheel_accum = 0
-        QApplication.instance().installEventFilter(self)
+        self.sidebar = Sidebar(self._app_icon, self)
+        root_layout.addWidget(self.sidebar)
 
-        self.monitor_controller = MonitorController(self)
-        self.monitor_controller.status_updated.connect(self.table_manager.update_status)
-        self.monitor_controller.session_finished.connect(self._on_session_finished)
-        self.monitor_controller.session_save_failed.connect(self._on_session_save_failed)
-        self.monitor_controller.user_went_idle.connect(self._on_user_went_idle)
-        self.monitor_controller.user_came_back.connect(self._on_user_came_back)
+        right = QWidget(self)
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
 
-        self.sync_controller = SyncController(token_provider=lambda: self.token, parent=self)
-        self.sync_controller.status_updated.connect(self.update_status_bar)
+        self.topbar = TopBar(right)
+        right_layout.addWidget(self.topbar)
 
-        # 失败会话重试定时器（每 30 秒检查一次）
-        self._retry_timer = QTimer(self)
-        self._retry_timer.setInterval(30_000)
-        self._retry_timer.timeout.connect(self._retry_failed_sessions)
-        self._retry_timer.start()
+        self._pages = QStackedWidget(right)
+        right_layout.addWidget(self._pages, 1)
+        root_layout.addWidget(right, 1)
 
-        # 搜索框防抖：连续输入时只在停顿后过滤一次，避免每按一键扫描全表。
-        self._search_timer = QTimer(self)
-        self._search_timer.setSingleShot(True)
-        self._search_timer.setInterval(150)
-        self._search_timer.timeout.connect(self._apply_table_search)
+        self.search_edit = self.topbar.search_edit
+        self.pushButton_procs = self.topbar.add_button
+        self.btn_crosshair = self.topbar.pick_button
+        self.btn_monitor_toggle = self.sidebar.monitor_button
+        self.account_button = self.sidebar.account_button
+        self.settings_button = self.sidebar.settings_button
+        self.btn_stats = self.sidebar.nav_stats
+        self.btn_analysis = self.sidebar.nav_analysis
 
-        # ---- 系统托盘 ----
-        self._setup_tray_icon()
-        self._setup_float_window()
+        self._apps_page = QWidget(self._pages)
+        apps_layout = QVBoxLayout(self._apps_page)
+        apps_layout.setContentsMargins(24, 16, 24, 24)
+        apps_layout.setSpacing(10)
 
-        # ---- 信号连接 ----
+        self._filter_bar = QWidget(self._apps_page)
+        self._filter_bar.setObjectName("filterBar")
+        filter_layout = QHBoxLayout(self._filter_bar)
+        filter_layout.setContentsMargins(0, 0, 0, 0)
+        filter_layout.setSpacing(6)
+
+        self.group_buttons = QButtonGroup(self)
+        self.group_buttons.setExclusive(True)
+        self._group_btn_container = QWidget(self._filter_bar)
+        self._group_btn_layout = QHBoxLayout(self._group_btn_container)
+        self._group_btn_layout.setContentsMargins(0, 0, 0, 0)
+        self._group_btn_layout.setSpacing(6)
+        self._group_btn_container.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._group_btn_container.customContextMenuRequested.connect(self._on_group_context_menu)
+        filter_layout.addWidget(self._group_btn_container)
+        filter_layout.addStretch(1)
+        apps_layout.addWidget(self._filter_bar)
+        self._rebuild_group_buttons()
+        self.group_buttons.buttonClicked.connect(self._on_group_changed)
+
+        self._table_container = self._build_table_content((0, 0, 0, 0))
+        apps_layout.addWidget(self._table_container, stretch=1)
+        self._pages.addWidget(self._apps_page)
+
+        self._stats_page = None
+        self._analysis_page = None
+
+        self._more_menu = QMenu(self)
+        self._build_more_menu(self._more_menu)
+        self.topbar.set_menu(self._more_menu)
+
+        self.sidebar.page_selected.connect(self._on_nav_page)
+        self.sidebar.account_requested.connect(self._on_account_clicked)
+        self.sidebar.settings_requested.connect(self.open_settings_dialog)
+        self.sidebar.monitor_toggled.connect(self._toggle_monitor)
+
         self.pushButton_procs.clicked.connect(self.open_add_app_dialog)
         self.btn_crosshair.pick_requested.connect(self.start_pick_window)
         self.btn_crosshair.right_clicked.connect(self._show_pick_button_menu)
-        self.search_edit.textChanged.connect(self._search_timer.start)
+        self.search_edit.textChanged.connect(self._on_search_text_changed)
+        self.menuBar().setVisible(False)
+
+    def _build_classic_ui(self):
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        toolbar = _NoContextToolBar()
+        self._toolbar = toolbar
+        toolbar.setMovable(False)
+        toolbar.setFloatable(False)
+        toolbar.setIconSize(QSize(27, 27))
+        toolbar.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        toolbar.layout().setSpacing(1)
+        toolbar.setStyleSheet(_toolbar_qss(self._is_dark_theme()))
+        toolbar.setMinimumHeight(64)
+        toolbar.layout().setAlignment(Qt.AlignVCenter)
+
+        self.btn_monitor_toggle = QPushButton("暂停监控")
+        self.btn_monitor_toggle.setToolTip("暂停/恢复全局监控")
+        self.btn_monitor_toggle.setFixedHeight(48)
         self.btn_monitor_toggle.clicked.connect(self._toggle_monitor)
-        self.settings_button.clicked.connect(self.open_settings_dialog)
+        toolbar.addWidget(self.btn_monitor_toggle)
+        toolbar.addWidget(self._add_spacer(3))
+
+        self.pushButton_procs = QPushButton("添加进程")
+        self.pushButton_procs.setToolTip("从本地选择一个程序添加到监控列表")
+        self.pushButton_procs.setFixedHeight(48)
+        self.pushButton_procs.clicked.connect(self.open_add_app_dialog)
+        toolbar.addWidget(self.pushButton_procs)
+        toolbar.addWidget(self._add_spacer(3))
+
+        self.btn_crosshair = PickButton("拾取窗口")
+        self.btn_crosshair.setToolTip("按住后拖动到目标窗口上松开，自动添加监控")
+        self.btn_crosshair.setProperty("crosshair", True)
+        self.btn_crosshair.setFixedHeight(48)
+        self.btn_crosshair.pick_requested.connect(self.start_pick_window)
+        self.btn_crosshair.right_clicked.connect(self._show_pick_button_menu)
+        toolbar.addWidget(self.btn_crosshair)
+        toolbar.addSeparator()
+
+        self.group_buttons = QButtonGroup(self)
+        self.group_buttons.setExclusive(True)
+        self._group_btn_container = QWidget()
+        self._group_btn_layout = QHBoxLayout(self._group_btn_container)
+        self._group_btn_layout.setContentsMargins(0, 0, 0, 0)
+        self._group_btn_layout.setSpacing(2)
+        self._group_btn_container.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._group_btn_container.customContextMenuRequested.connect(self._on_group_context_menu)
+        toolbar.addWidget(self._group_btn_container)
+        toolbar.addWidget(self._add_spacer(3))
+        self._rebuild_group_buttons()
+        self.group_buttons.buttonClicked.connect(self._on_group_changed)
+
+        self.search_edit = ToolbarSearchEdit()
+        self.search_edit.setPlaceholderText("搜索名称...")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setMinimumWidth(60)
+        self.search_edit.setFixedHeight(48)
+        self.search_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.search_edit.setToolTip("按应用名称或路径搜索，支持多个关键词")
+        self.search_edit.setProperty("search", True)
+        self.search_edit.textChanged.connect(self._on_search_text_changed)
+        toolbar.addWidget(self.search_edit)
+        toolbar.addWidget(self._add_spacer(3))
+
+        self.btn_stats = QPushButton("统计")
+        self.btn_stats.setToolTip("查看应用使用时长统计")
+        self.btn_stats.setFixedHeight(48)
         self.btn_stats.clicked.connect(self.open_stats)
+        toolbar.addWidget(self.btn_stats)
+        toolbar.addWidget(self._add_spacer(3))
+
+        self.btn_analysis = QPushButton("分析")
+        self.btn_analysis.setToolTip("时段分布 / 热力图 / 画像 / 对比")
+        self.btn_analysis.setFixedHeight(48)
         self.btn_analysis.clicked.connect(self.open_analysis)
+        toolbar.addWidget(self.btn_analysis)
+        toolbar.addWidget(self._add_spacer(3))
+
+        self.btn_ai = QPushButton("AI 评价")
+        self.btn_ai.setToolTip("让 AI 点评你的使用习惯与常用软件")
+        self.btn_ai.setFixedHeight(48)
         self.btn_ai.clicked.connect(self.open_ai_review)
+        toolbar.addWidget(self.btn_ai)
+        toolbar.addWidget(self._add_spacer(3))
 
-        # ---- 运行统计 ----
-        self._app_start_time = datetime.datetime.now()
+        self.account_button = QPushButton("登录")
+        self.account_button.setObjectName("account_button")
+        self.account_button.setFixedHeight(48)
+        self.account_button.setCursor(Qt.PointingHandCursor)
+        self.account_button.setToolTip("账号与云存档")
+        self.account_button.setProperty("logged", False)
+        self.account_button.clicked.connect(self._on_account_clicked)
+        toolbar.addWidget(self.account_button)
+        toolbar.addWidget(self._add_spacer(3))
 
-        # ---- 启动 ----
-        self.statusBar().setSizeGripEnabled(False)
-        version_label = QLabel(VERSION)
-        version_label.setProperty("role", "muted")
-        version_label.setStyleSheet("font-size: 11px; color: #cbd5e1;")
-        self._version_label = version_label
-        self.statusBar().addPermanentWidget(version_label)
-        self._size_grip = StyledSizeGrip(self.statusBar())
-        self.statusBar().addPermanentWidget(self._size_grip)
-        self._update_version_label_margin()
-        self._refresh_toolbar_icons()
-        self.statusBar().showMessage("系统就绪，正在初始化...", 3000)
+        self.settings_button = QPushButton()
+        self.settings_button.setToolTip("设置")
+        self.settings_button.setProperty("settings", True)
+        self.settings_button.setFixedSize(48, 48)
+        self.settings_button.setIconSize(QSize(27, 27))
+        self.settings_button.clicked.connect(self.open_settings_dialog)
+        toolbar.addWidget(self.settings_button)
 
-        self._refresh_table()
-        self.monitor_controller.start(AppRepository.get_watched_apps_info())
-        self.sync_controller.start()
-        QTimer.singleShot(0, self._try_auto_login)
+        self._build_menubar()
+        self.addToolBar(toolbar)
 
-        # 读取监控开关状态
-        if not self._settings.get("monitorEnabled", True):
-            self.monitor_controller.pause()
-            self.btn_monitor_toggle.setText("恢复监控")
-            self.btn_monitor_toggle.setProperty("paused", True)
-            self.btn_monitor_toggle.setStyle(self.btn_monitor_toggle.style())
-            self.statusBar().showMessage("监控已暂停")
+        self._table_container = self._build_table_content((16, 12, 16, 18))
+        main_layout.addWidget(self._table_container, stretch=1)
+
+        self._stats_page = None
+        self._analysis_page = None
+        self.menuBar().setVisible(True)
+        QTimer.singleShot(0, self._schedule_toolbar_relayout)
+
+    def _build_menubar(self):
+        mb = self.menuBar()
+        mb.clear()
+        fm = mb.addMenu("文件")
+        fm.addAction(self.act_add_app)
+        fm.addAction(self.act_pick_window)
+        fm.addSeparator()
+        fm.addAction(self.act_exit)
+
+        vm = mb.addMenu("视图")
+        vm.addAction(self.act_stats)
+        vm.addAction(self.act_analysis)
+        vm.addAction(self.act_ai)
+        vm.addAction(self.act_groups)
+        vm.addAction(self.act_zoom_dialog)
+        vm.addAction(self.act_zoom_in)
+        vm.addAction(self.act_zoom_out)
+        vm.addAction(self.act_zoom_reset)
+
+        tm = mb.addMenu("工具")
+        tm.addAction(self.act_monitor_toggle)
+        tm.addSeparator()
+        tm.addAction(self.act_settings)
+        tm.addAction(self.act_cloud)
+        tm.addAction(self.act_transfer)
+        tm.addAction(self.act_clear_failed)
+
+        hm = mb.addMenu("帮助")
+        hm.addAction(self.act_about)
+
+    def _on_search_text_changed(self, _text):
+        timer = getattr(self, "_search_timer", None)
+        if timer is not None:
+            timer.start()
 
     def _add_spacer(self, width):
         s = QWidget()
@@ -577,32 +713,27 @@ class Mywindow(QMainWindow):
         return s
 
     def _adjust_toolbar_layout(self):
-        available_width = self.width()
+        if self.is_classic_ui() and hasattr(self, "_toolbar"):
+            available_width = self.width()
+            if available_width >= 1100:
+                spacer_width = 3
+            elif available_width >= 950:
+                spacer_width = 2
+            elif available_width >= 820:
+                spacer_width = 1
+            else:
+                spacer_width = 0
+            for spacer in self._spacers:
+                spacer.setFixedWidth(spacer_width)
+            for name in ("pushButton_procs", "btn_stats", "btn_analysis", "btn_ai"):
+                widget = getattr(self, name, None)
+                if widget is not None:
+                    widget.setVisible(True)
+        if hasattr(self, "_filter_bar") or self.is_classic_ui():
+            self._layout_group_buttons()
 
-        if available_width >= 1100:
-            spacer_width = 3
-            show_secondary = True
-        elif available_width >= 950:
-            spacer_width = 2
-            show_secondary = True
-        elif available_width >= 820:
-            spacer_width = 1
-            show_secondary = True
-        else:
-            spacer_width = 0
-            show_secondary = True
-
-        for spacer in self._spacers:
-            spacer.setFixedWidth(spacer_width)
-
-        if hasattr(self, "pushButton_procs"):
-            self.pushButton_procs.setVisible(show_secondary)
-        if hasattr(self, "btn_stats"):
-            self.btn_stats.setVisible(show_secondary)
-        if hasattr(self, "btn_analysis"):
-            self.btn_analysis.setVisible(show_secondary)
-        if hasattr(self, "btn_ai"):
-            self.btn_ai.setVisible(show_secondary)
+    def is_classic_ui(self) -> bool:
+        return getattr(self, "_ui_style", "modern") == "classic"
 
     def _is_dark_theme(self) -> bool:
         return is_dark_theme()
@@ -620,13 +751,12 @@ class Mywindow(QMainWindow):
         return QIcon(pixmap)
 
     def _style_toolbar_extension(self) -> None:
-        """让 QToolBar 原生扩展按钮可见：显式主题箭头 + tooltip + 手型光标。
-
-        该按钮由 QToolBar 在需要溢出时才创建，因此每次布局后都补一次。
-        """
+        toolbar = getattr(self, "_toolbar", None)
+        if toolbar is None:
+            return
         arrow_color = "#e2e8f0" if self._is_dark_theme() else "#94a3b8"
         icon = self._make_arrow_icon(arrow_color)
-        for widget in self._toolbar.findChildren(QToolButton):
+        for widget in toolbar.findChildren(QToolButton):
             if "Extension" not in widget.metaObject().className():
                 continue
             widget.setArrowType(Qt.NoArrow)
@@ -636,14 +766,19 @@ class Mywindow(QMainWindow):
             widget.setCursor(Qt.PointingHandCursor)
 
     def _relayout_toolbar(self) -> None:
-        self._adjust_toolbar_layout()
+        if self.is_classic_ui() and hasattr(self, "_toolbar"):
+            self._adjust_toolbar_layout()
+            self._layout_group_buttons()
+            try:
+                self._toolbar.layout().activate()
+                self._toolbar.updateGeometry()
+            except Exception:
+                pass
+            self._style_toolbar_extension()
+            return
         self._layout_group_buttons()
-        try:
-            self._toolbar.layout().activate()
-            self._toolbar.updateGeometry()
-        except Exception:
-            pass
-        self._style_toolbar_extension()
+        if hasattr(self, "_filter_bar"):
+            self._filter_bar.updateGeometry()
 
     def _deferred_relayout(self) -> None:
         self._toolbar_relayout_pending = False
@@ -677,12 +812,19 @@ class Mywindow(QMainWindow):
         else:
             label.setContentsMargins(0, 0, 0, 0)
 
+    def _set_monitor_visual(self, paused: bool):
+        if hasattr(self, "sidebar"):
+            self.sidebar.set_monitor_paused(paused)
+        else:
+            self.btn_monitor_toggle.setText("恢复监控" if paused else "暂停监控")
+        self.btn_monitor_toggle.setProperty("paused", paused)
+        if not hasattr(self, "sidebar"):
+            self.btn_monitor_toggle.setStyle(self.btn_monitor_toggle.style())
+
     def _toggle_monitor(self):
         if self.monitor_controller.is_paused:
             self.monitor_controller.resume()
-            self.btn_monitor_toggle.setText("暂停监控")
-            self.btn_monitor_toggle.setProperty("paused", False)
-            self.btn_monitor_toggle.setStyle(self.btn_monitor_toggle.style())
+            self._set_monitor_visual(False)
             self._settings.set("monitorEnabled", True)
             self.table_manager.cancel_sort_preserve()
             self.statusBar().showMessage("监控已恢复", 3000)
@@ -690,9 +832,7 @@ class Mywindow(QMainWindow):
                 self.float_window.on_paused(False)
         else:
             self.monitor_controller.pause()
-            self.btn_monitor_toggle.setText("恢复监控")
-            self.btn_monitor_toggle.setProperty("paused", True)
-            self.btn_monitor_toggle.setStyle(self.btn_monitor_toggle.style())
+            self._set_monitor_visual(True)
             self._settings.set("monitorEnabled", False)
             self.statusBar().showMessage("监控已暂停")
             if getattr(self, "float_window", None) is not None:
@@ -802,9 +942,12 @@ class Mywindow(QMainWindow):
                 item.widget().deleteLater()
 
         groups = AppRepository.get_all_groups()
+        chip_height = 40 if self.is_classic_ui() else 30
+        compact_width = 40 if self.is_classic_ui() else 32
 
         # 「全部」按钮（固定，颜色更深以区分）
         btn_all = GroupChipButton("全部", None, draggable=False, window=self)
+        btn_all.setFixedHeight(chip_height)
         btn_all.setProperty("fixed_btn", True)
         btn_all.setToolTip("全部")
         self.group_buttons.addButton(btn_all)
@@ -817,6 +960,7 @@ class Mywindow(QMainWindow):
         # 放不下由整体「…」聚合处理，不再对单个 chip 做像素截断）
         for gid, gname, color in groups:
             btn = GroupChipButton(gname, gid, draggable=True, window=self, color=color)
+            btn.setFixedHeight(chip_height)
             btn.setToolTip(gname)
             self.group_buttons.addButton(btn)
             self._group_btn_layout.addWidget(btn)
@@ -825,20 +969,22 @@ class Mywindow(QMainWindow):
 
         # [「...」按钮] 分组溢出折叠（固定末尾，位于「+」之前）
         self._btn_group_overflow = QPushButton("...")
-        self._btn_group_overflow.setFixedHeight(40)
-        self._btn_group_overflow.setFixedWidth(40)
+        self._btn_group_overflow.setFixedHeight(chip_height)
+        self._btn_group_overflow.setFixedWidth(compact_width)
         self._btn_group_overflow.setToolTip("更多分组")
         self._btn_group_overflow.setProperty("group_btn", True)
+        self._btn_group_overflow.setProperty("compact_btn", True)
         self._btn_group_overflow.setCheckable(True)
         self._btn_group_overflow.clicked.connect(self._show_group_overflow_menu)
         self._group_btn_layout.addWidget(self._btn_group_overflow)
 
         # [+按钮] 管理分组（固定末尾）
         btn_manage = QPushButton("+")
-        btn_manage.setFixedHeight(40)
-        btn_manage.setFixedWidth(40)
+        btn_manage.setFixedHeight(chip_height)
+        btn_manage.setFixedWidth(compact_width)
         btn_manage.setToolTip("管理分组")
         btn_manage.setProperty("group_btn", True)
+        btn_manage.setProperty("compact_btn", True)
         btn_manage.clicked.connect(self._open_group_dialog)
         self._group_btn_layout.addWidget(btn_manage)
         self._btn_manage = btn_manage
@@ -848,26 +994,88 @@ class Mywindow(QMainWindow):
         self._schedule_toolbar_relayout()
 
     def _available_group_width(self):
-        """计算分组区可用的横向宽度（固定预留其它控件，避免折叠抖动）。"""
-        total = self._toolbar.width()
+        if self.is_classic_ui() and hasattr(self, "_toolbar"):
+            total = self._toolbar.width()
+            if total <= 0:
+                total = self.width()
+            container = getattr(self, "_group_btn_container", None)
+            reserved = 0
+            for action in self._toolbar.actions():
+                if action.isSeparator():
+                    reserved += 6
+                    continue
+                widget = self._toolbar.widgetForAction(action)
+                if widget is None or widget is container:
+                    continue
+                if widget.minimumWidth() > 0:
+                    reserved += widget.minimumWidth()
+                else:
+                    hint = widget.sizeHint().width()
+                    reserved += hint if hint > 0 else widget.width()
+            reserved += 24
+            return max(80, total - reserved)
+
+        total = self._filter_bar.width() if hasattr(self, "_filter_bar") else self.width()
         if total <= 0:
-            total = self.width()
-        container = getattr(self, "_group_btn_container", None)
-        reserved = 0
-        for action in self._toolbar.actions():
-            if action.isSeparator():
-                reserved += 6
-                continue
-            widget = self._toolbar.widgetForAction(action)
-            if widget is None or widget is container:
-                continue
-            if widget.minimumWidth() > 0:
-                reserved += widget.minimumWidth()
-            else:
-                hint = widget.sizeHint().width()
-                reserved += hint if hint > 0 else widget.width()
-        reserved += 24
-        return max(80, total - reserved)
+            total = max(360, self.width() - 208)
+        return max(80, total - 8)
+
+    def _on_nav_page(self, key):
+        if self.is_classic_ui():
+            if key == "stats":
+                self.open_stats()
+            elif key == "analysis":
+                self.open_analysis()
+            return
+        if key == "stats":
+            widget = self._ensure_stats_page()
+            title, subtitle = "统计", "查看专注与运行统计"
+            show_search = show_actions = False
+        elif key == "analysis":
+            widget = self._ensure_analysis_page()
+            title, subtitle = "分析", "查看使用趋势与分布"
+            show_search = show_actions = False
+        else:
+            widget = self._apps_page
+            title, subtitle = "应用记录", "查看已监控应用的使用情况"
+            show_search = show_actions = True
+        key = key if key in ("apps", "stats", "analysis") else "apps"
+        self._pages.setCurrentWidget(widget)
+        self.sidebar.set_page(key)
+        self.topbar.set_page(title, subtitle, show_search, show_actions)
+
+    def _ensure_stats_page(self):
+        if self._stats_page is None:
+            from ui.stats import StatsView
+            self._stats_page = StatsView(self._pages)
+            self._pages.addWidget(self._stats_page)
+        return self._stats_page
+
+    def _ensure_analysis_page(self):
+        if self._analysis_page is None:
+            from ui.analysis import AnalysisView
+            self._analysis_page = AnalysisView(self._pages)
+            self._pages.addWidget(self._analysis_page)
+        return self._analysis_page
+
+    def _build_more_menu(self, menu):
+        menu.addAction(self.act_add_app)
+        menu.addAction(self.act_pick_window)
+        menu.addSeparator()
+        menu.addAction(self.act_stats)
+        menu.addAction(self.act_analysis)
+        menu.addAction(self.act_ai)
+        menu.addAction(self.act_groups)
+        menu.addAction(self.act_zoom_dialog)
+        menu.addSeparator()
+        menu.addAction(self.act_settings)
+        menu.addAction(self.act_cloud)
+        menu.addAction(self.act_transfer)
+        menu.addAction(self.act_clear_failed)
+        menu.addAction(self.act_restore_dead)
+        menu.addSeparator()
+        menu.addAction(self.act_about)
+        menu.addAction(self.act_exit)
 
     def _layout_group_buttons(self):
         """按可用宽度显示分组按钮，放不下的收进「...」按钮。"""
@@ -911,6 +1119,7 @@ class Mywindow(QMainWindow):
                 self._current_group_id is not None
                 and any(b.property("group_id") == self._current_group_id for b in hidden)
             )
+            compact_width = 40 if self.is_classic_ui() else 32
             if hidden:
                 overflow.setVisible(True)
                 if active_hidden:
@@ -922,13 +1131,13 @@ class Mywindow(QMainWindow):
                 else:
                     overflow.setText("...")
                     overflow.setToolTip("更多分组")
-                    overflow.setFixedWidth(40)
+                    overflow.setFixedWidth(compact_width)
                     overflow.setChecked(False)
             else:
                 overflow.setVisible(False)
                 overflow.setText("...")
                 overflow.setToolTip("更多分组")
-                overflow.setFixedWidth(40)
+                overflow.setFixedWidth(compact_width)
                 overflow.setChecked(False)
             self._clamp_group_container_width()
         finally:
@@ -961,7 +1170,8 @@ class Mywindow(QMainWindow):
             count += 1
         if count > 1:
             used += spacing * (count - 1)
-        floor = 44 + 40 + 40 + spacing * 2  # 下限：「全部」+「…」+「+」
+        compact_width = 40 if self.is_classic_ui() else 32
+        floor = 44 + compact_width + compact_width + spacing * 2  # 下限：「全部」+「…」+「+」
         content = max(floor, used)
         # 只设下限、不固定宽度：polish 后 sizeHint 变大时容器仍可增长，
         # 从而绝不会把 chip 压到小于文字宽度而裁切。
@@ -1171,6 +1381,47 @@ class Mywindow(QMainWindow):
             QMessageBox.information(self, "已清除", msg)
         else:
             QMessageBox.critical(self, "清除失败", msg)
+
+    def _on_restore_dead_letters(self):
+        count = get_dead_letter_count()
+        if count <= 0:
+            QMessageBox.information(self, "恢复死信会话", "当前没有死信会话。")
+            return
+        reply = QMessageBox.question(
+            self, "恢复死信会话",
+            f"发现 {count} 条达到重试上限的会话。\n\n"
+            "恢复后会重置重试次数并放回失败队列，是否继续？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        try:
+            restored = restore_dead_letter_sessions()
+        except Exception as e:
+            QMessageBox.critical(self, "恢复失败", str(e))
+            return
+        cold_left = get_dead_letter_count()
+        if restored:
+            if cold_left:
+                QMessageBox.warning(
+                    self, "部分完成",
+                    f"已恢复 {restored} 条，但冷存储仍有 {cold_left} 条未清理。",
+                )
+            else:
+                QMessageBox.information(
+                    self, "恢复完成",
+                    f"已恢复 {restored} 条死信会话，将在后台定时重试。",
+                )
+        elif cold_left == 0:
+            QMessageBox.information(
+                self, "恢复死信会话",
+                "死信会话已在主队列中，冷存储已清理。",
+            )
+        else:
+            QMessageBox.warning(
+                self, "恢复未完成",
+                "死信未写入主队列，冷存储已保留，请稍后重试。",
+            )
 
     def _show_about(self):
         QMessageBox.about(self, "关于 Kokoro Journey", f"<h3>Kokoro Journey</h3><br><p>桌面活动统计系统</p><p>版本：{VERSION}</p>")
@@ -1514,6 +1765,8 @@ class Mywindow(QMainWindow):
         self.token = token
         self.username = username
         self.account_button.setText(f"{username} ▾")
+        if hasattr(self, "sidebar"):
+            self.sidebar.set_user(username)
         self.account_button.setProperty("logged", True)
         self.account_button.style().unpolish(self.account_button)
         self.account_button.style().polish(self.account_button)
@@ -1556,43 +1809,53 @@ class Mywindow(QMainWindow):
         else:
             print("[MainWindow] 自动登录失败，需手动登录")
 
-    def _logout(self):
-        print("[MainWindow] 用户点击退出登录")
+    def _clear_login_state(self):
         self.token = None
         self.username = None
         self.account_button.setText("登录")
+        if hasattr(self, "sidebar"):
+            self.sidebar.set_user(None)
         self.account_button.setProperty("logged", False)
         self.account_button.style().unpolish(self.account_button)
         self.account_button.style().polish(self.account_button)
+
+    def _logout(self):
+        print("[MainWindow] 用户点击退出登录")
+        self._clear_login_state()
         self.statusBar().showMessage("已退出登录", 3000)
         print("[MainWindow] 退出登录完成, UI 已恢复")
 
     def _refresh_toolbar_icons(self):
         is_dark = self._is_dark_theme()
-
-        crosshair_color = "#6ee7b7" if is_dark else "#16a34a"
-        gear_color = "#94a3b8" if is_dark else "#475569"
-
-        self.btn_crosshair.setIcon(
-            _themed_icon(os.path.join(self._base, "icons", "crosshair.svg"), crosshair_color)
-        )
-        self.settings_button.setIcon(
-            _themed_icon(os.path.join(self._base, "icons", "gear.svg"), gear_color)
-        )
-
-        self._toolbar.setStyleSheet(_toolbar_qss(is_dark))
-        self._style_toolbar_extension()
-
+        if self.is_classic_ui():
+            crosshair_color = "#6ee7b7" if is_dark else "#16a34a"
+            gear_color = "#94a3b8" if is_dark else "#475569"
+            if hasattr(self, "btn_crosshair"):
+                self.btn_crosshair.setIcon(
+                    _themed_icon(os.path.join(self._base, "icons", "crosshair.svg"), crosshair_color)
+                )
+            if hasattr(self, "settings_button"):
+                self.settings_button.setIcon(
+                    _themed_icon(os.path.join(self._base, "icons", "gear.svg"), gear_color)
+                )
+            if hasattr(self, "_toolbar"):
+                self._toolbar.setStyleSheet(_toolbar_qss(is_dark))
+                self._style_toolbar_extension()
+            self._apply_depth(is_dark)
+        else:
+            if hasattr(self, "topbar"):
+                self.topbar.set_dark(is_dark)
+            if hasattr(self, "sidebar"):
+                self.sidebar.set_dark(is_dark)
         if hasattr(self, "table_manager"):
             self.table_manager.set_dark_mode(is_dark)
         if hasattr(self, "_size_grip"):
             self._size_grip.set_dark_mode(is_dark)
-        self._apply_depth(is_dark)
         if getattr(self, "float_window", None) is not None:
             self.float_window.update()
 
     def _apply_depth(self, is_dark: bool):
-        if not hasattr(self, "tableWidget"):
+        if not self.is_classic_ui() or not hasattr(self, "tableWidget"):
             return
         if getattr(self, "_table_shadow", None) is None:
             self._table_shadow = QGraphicsDropShadowEffect(self)
@@ -1670,6 +1933,86 @@ class Mywindow(QMainWindow):
         zoom = int(self._settings.get("tableZoom", 100))
         self.table_manager.apply_zoom(zoom / 100.0)
 
+    def apply_ui_style(self, style, mode=None):
+        style = resolve_ui_style(style)
+        if mode is None:
+            mode = self._settings.get("themeMode", "system")
+        state = self._capture_ui_state()
+        changed = style != self._ui_style
+        self._ui_style = style
+        apply_theme(mode, style)
+        if changed:
+            self._rebuild_ui(state)
+        else:
+            self._refresh_toolbar_icons()
+
+    def _capture_ui_state(self):
+        return {
+            "search": self.search_edit.text() if hasattr(self, "search_edit") else "",
+            "row": self.tableWidget.currentRow() if hasattr(self, "tableWidget") else -1,
+            "paused": (
+                self.monitor_controller.is_paused
+                if hasattr(self, "monitor_controller")
+                else not self._settings.get("monitorEnabled", True)
+            ),
+            "geometry": self.geometry(),
+            "maximized": self.isMaximized(),
+            "fullscreen": self.isFullScreen(),
+        }
+
+    def _rebuild_ui(self, state):
+        old_manager = getattr(self, "table_manager", None)
+        if old_manager is not None and hasattr(self, "monitor_controller"):
+            try:
+                self.monitor_controller.status_updated.disconnect(old_manager.update_status)
+            except (RuntimeError, TypeError):
+                pass
+            old_manager.deleteLater()
+
+        self._build_ui()
+        self._setup_table_manager()
+        if hasattr(self, "monitor_controller"):
+            self.monitor_controller.status_updated.connect(self.table_manager.update_status)
+
+        if state["search"]:
+            self.search_edit.blockSignals(True)
+            self.search_edit.setText(state["search"])
+            self.search_edit.blockSignals(False)
+
+        self._refresh_table()
+        self._restore_ui_state(state)
+        self._refresh_toolbar_icons()
+        QTimer.singleShot(0, self._schedule_toolbar_relayout)
+
+    def _restore_ui_state(self, state):
+        self._restore_account_display()
+        self._set_monitor_visual(state["paused"])
+
+        row = state.get("row", -1)
+        if row >= 0 and row < self.tableWidget.rowCount():
+            self.tableWidget.selectRow(row)
+
+        if state["fullscreen"]:
+            self.showFullScreen()
+        elif state["maximized"]:
+            self.showMaximized()
+        else:
+            self.setGeometry(state["geometry"])
+
+    def _restore_account_display(self):
+        if self.username:
+            self.account_button.setText(f"{self.username} ▾")
+            self.account_button.setProperty("logged", True)
+            if hasattr(self, "sidebar"):
+                self.sidebar.set_user(self.username)
+        else:
+            self.account_button.setText("登录")
+            self.account_button.setProperty("logged", False)
+            if hasattr(self, "sidebar"):
+                self.sidebar.set_user(None)
+        self.account_button.style().unpolish(self.account_button)
+        self.account_button.style().polish(self.account_button)
+
     def _restore_window_state(self):
         if not getattr(sys, "frozen", False):
             self._geometry_restored = False
@@ -1728,10 +2071,18 @@ class Mywindow(QMainWindow):
             self._settings.set("windowState", "normal")
 
     def open_stats(self):
-        StatsDialog(parent=self).exec()
+        if self.is_classic_ui():
+            from ui.stats import StatsDialog
+            StatsDialog(self).exec()
+            return
+        self._on_nav_page("stats")
 
     def open_analysis(self):
-        AnalysisDialog(parent=self).exec()
+        if self.is_classic_ui():
+            from ui.analysis import AnalysisDialog
+            AnalysisDialog(self).exec()
+            return
+        self._on_nav_page("analysis")
 
     def open_ai_review(self):
         AiReviewDialog(parent=self).exec()
@@ -1742,6 +2093,13 @@ class Mywindow(QMainWindow):
         # 交给后台 worker 线程执行，避免在 UI 线程做查库/网络导致界面卡死
         self.sync_controller.request_sync_now()
         self.update_status_bar("正在后台同步…")
+
+    def _on_sync_auth_expired(self):
+        if not self.token:
+            return
+        self._clear_login_state()
+        self.update_status_bar("登录已过期，请重新登录。")
+        self.open_login_dialog()
 
     def _on_session_save_failed(self, exe_name: str, error: str):
         count = get_failed_queue_count()
@@ -1774,10 +2132,17 @@ class Mywindow(QMainWindow):
             success, remaining = retry_failed_sessions()
             return success, (success, remaining)
 
-        self._run_bg_worker(task, self._on_retry_failed_done)
+        try:
+            self._run_bg_worker(task, self._on_retry_failed_done)
+        except Exception as e:
+            self._retry_inflight = False
+            self.statusBar().showMessage(f"失败会话重试启动失败：{e}", 8000)
 
     def _on_retry_failed_done(self, ok, result):
         self._retry_inflight = False
+        if not ok:
+            self.statusBar().showMessage(f"失败会话重试失败：{result}", 8000)
+            return
         success, remaining = result if isinstance(result, tuple) else (0, 0)
         if success > 0:
             self._refresh_table()

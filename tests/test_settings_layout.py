@@ -48,10 +48,14 @@ check("常规页控件", all(on_page(0, w) for w in (
     dlg.combo_close_action, dlg.check_autostart,
     dlg.check_minimize_on_start, dlg.check_hide_on_pick,
     dlg.check_show_tray, dlg.radio_light, dlg.radio_dark, dlg.radio_system,
+    dlg.radio_style_modern, dlg.radio_style_classic,
     dlg.radio_fmt_chinese, dlg.radio_fmt_english, dlg.radio_fmt_numeric,
     dlg.btn_zoom)))
+check("默认界面风格为极简", dlg.radio_style_modern.isChecked())
 check("监控与同步页控件", all(on_page(1, w) for w in (
     dlg.check_sync_enabled, dlg.spin_sync_interval,
+    dlg._sync_status_label, dlg._sync_last_label, dlg._sync_pending_label,
+    dlg.btn_sync_now,
     dlg.check_idle_enabled, dlg.spin_idle_threshold, dlg.check_idle_tip)))
 check("云存档页控件", all(on_page(2, w) for w in (
     dlg.check_cloud_enabled, dlg.check_cloud_sync_login, dlg.check_cloud_auto_upload,

@@ -7,15 +7,20 @@ from typing import Callable, Optional
 
 class SyncController(QObject):
     status_updated = Signal(str)
+    sync_finished = Signal(bool, str)
+    auth_expired = Signal()
     _request_stop = Signal()
     _request_pause = Signal()
     _request_resume = Signal()
     _request_set_interval = Signal(int)
     _request_sync_now = Signal()
 
-    def __init__(self, token_provider: Callable[[], Optional[str]], parent=None):
+    def __init__(self, token_provider: Callable[[], Optional[str]],
+                 username_provider: Optional[Callable[[], Optional[str]]] = None,
+                 parent=None):
         super().__init__(parent)
         self._token_provider = token_provider
+        self._username_provider = username_provider
         self._thread = None
         self._worker = None
 
@@ -23,7 +28,10 @@ class SyncController(QObject):
         if self._thread and self._thread.isRunning():
             return
         self._thread = QThread(self)
-        self._worker = ApiSyncWorker(self._token_provider)
+        worker_kwargs = {}
+        if self._username_provider is not None:
+            worker_kwargs["username_provider"] = self._username_provider
+        self._worker = ApiSyncWorker(self._token_provider, **worker_kwargs)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.start_service)
         self._request_stop.connect(self._worker.stop, Qt.QueuedConnection)
@@ -32,6 +40,8 @@ class SyncController(QObject):
         self._request_set_interval.connect(self._worker.set_interval, Qt.QueuedConnection)
         self._request_sync_now.connect(self._worker.perform_sync_check, Qt.QueuedConnection)
         self._worker.status_updated.connect(self.status_updated, Qt.QueuedConnection)
+        self._worker.sync_finished.connect(self.sync_finished, Qt.QueuedConnection)
+        self._worker.auth_expired.connect(self.auth_expired, Qt.QueuedConnection)
         self._worker.finished.connect(self._thread.quit)
         self._thread.finished.connect(self._on_thread_finished)
         self._thread.start()

@@ -489,9 +489,13 @@ def upload_game(token: str, local_dir: str, name: str, identifier: Optional[str]
             except requests.exceptions.RequestException as e:
                 delete_version(token, server_id, vid)
                 return False, _friendly_error(e)
+            except Exception as e:  # noqa: BLE001 - 本地读盘/线程异常也要清理半成品版本
+                delete_version(token, server_id, vid)
+                return False, str(e)
 
     ok, res = _post_json(token, f"/saves/games/{server_id}/versions/{vid}/commit")
     if not ok:
+        delete_version(token, server_id, vid)
         return False, res
     return True, {"server_id": server_id, "slot": slot, "version_id": vid,
                   "version": vnum, "fingerprint": tree_fingerprint(local_dir)}
@@ -616,6 +620,8 @@ def prepare_download(token: str, server_id: int, version_id: int, target_dir: st
             if sha256_file(dest) != f["sha256"]:
                 return "error", f"校验失败: {rel}"
             _set_mtime(dest, f.get("mtimeNs"))
+        except requests.exceptions.RequestException as e:
+            return "error", _friendly_error(e)
         except (OSError, ValueError) as e:
             return "error", str(e)
         return "ok", None
@@ -641,9 +647,16 @@ def prepare_download(token: str, server_id: int, version_id: int, target_dir: st
         if r.status_code >= 400:
             return "error", _detail(r)
         try:
-            _extract_download_zip(r.content, tmp, entry_by_rel)
+            content = r.content
+        except requests.exceptions.RequestException as e:
+            return "error", _friendly_error(e)
+        try:
+            _extract_download_zip(content, tmp, entry_by_rel)
         except (ValueError, OSError, zipfile.BadZipFile) as e:
             return "error", str(e)
+        for f in batch:
+            if not os.path.isfile(safe_join_local(tmp, f["path"])):
+                return "error", f"下载缺少文件: {f['path']}"
         return "ok", None
 
     def _run(batch):

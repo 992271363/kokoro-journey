@@ -104,6 +104,67 @@ Settings().set("floatWindowScale", 100)
 fw.apply_settings()
 check("恢复缩放尺寸", fw.width() == w1)
 
+# ---- 主题 / 风格 ----
+from ui.tokens import palette_for  # noqa: E402
+
+
+def _same_color(color, value):
+    expected = QColor(value)
+    return (color.red(), color.green(), color.blue()) == (
+        expected.red(), expected.green(), expected.blue())
+
+
+Settings().set("uiStyle", "modern")
+Settings().set("themeMode", "light")
+fw._state = "focused"
+_c = fw._theme_colors()
+_p = palette_for(False)
+check("极简浅色：背景使用 surface", _same_color(_c["bg"], _p["surface"]))
+check("极简浅色：背景保持半透明", _c["bg"].alpha() == 246)
+check("极简浅色：边框使用 border_strong",
+      _same_color(_c["border"], _p["border_strong"]))
+check("极简浅色：正文使用 text", _same_color(_c["text"], _p["text"]))
+check("极简浅色：次要文字使用 muted", _same_color(_c["muted"], _p["muted"]))
+check("极简浅色：focused 状态使用 success",
+      _same_color(fw._state_color(), _p["success"]))
+fw._state = "running"
+check("极简浅色：running 状态使用 accent_text",
+      _same_color(fw._state_color(), _p["accent_text"]))
+
+Settings().set("themeMode", "dark")
+_c = fw._theme_colors()
+_p = palette_for(True)
+check("极简深色：背景使用 surface", _same_color(_c["bg"], _p["surface"]))
+check("极简深色：背景保持半透明", _c["bg"].alpha() == 235)
+check("极简深色：正文使用 text", _same_color(_c["text"], _p["text"]))
+
+Settings().set("uiStyle", "classic")
+_c = fw._theme_colors()
+check("经典深色：保留旧背景", _c["bg"].getRgb() == (30, 41, 59, 235))
+check("经典深色：保留旧边框", _c["border"].getRgb() == (148, 163, 184, 90))
+check("经典深色：保留旧正文", _c["text"].getRgb() == (226, 232, 240, 255))
+fw._state = "focused"
+check("经典深色：保留旧状态色",
+      _same_color(fw._state_color(), QColor("#22c55e")))
+
+Settings().set("themeMode", "light")
+_c = fw._theme_colors()
+check("经典浅色：保留旧背景", _c["bg"].getRgb() == (255, 255, 255, 246))
+check("经典浅色：保留旧边框", _c["border"].getRgb() == (15, 23, 42, 40))
+
+Settings().set("uiStyle", "modern")
+_light_bg = fw._theme_colors()["bg"].getRgb()
+Settings().set("themeMode", "dark")
+check("切换明暗后悬浮窗颜色实时变化",
+      fw._theme_colors()["bg"].getRgb() != _light_bg)
+Settings().set("uiStyle", "classic")
+check("切换风格后悬浮窗颜色实时变化",
+      fw._theme_colors()["bg"].getRgb() == (30, 41, 59, 235))
+
+Settings().set("uiStyle", "modern")
+Settings().set("themeMode", "light")
+fw._state = "none"
+
 # 点击穿透
 Settings().set("floatWindowClickThrough", True)
 fw.apply_settings()

@@ -5,7 +5,11 @@ from PySide6.QtCore import QObject, Signal, Slot, QTimer, Qt
 from sqlalchemy.orm import joinedload, Session
 from db.database import SessionLocal
 from db.models import ProcessSession, AppUsageSummary, AppDailyUsage
-from core.api import send_data_to_api
+from core import sync_merge, sync_state
+from core.api import get_data_from_api, send_data_to_api
+from core.daily_rebuild import rebuild_app_usage
+from util.device import get_device_id
+from util.path import app_paths_exist
 from typing import List
 
 
@@ -41,13 +45,14 @@ def get_and_prepare_sync_data():
                     "focusDurationSeconds": activity.focus_duration_seconds
                 })
             data_to_send.append({
+                "sessionUid": session.session_uid,
                 "uid": app.uid,
                 "executableName": app.executable_name,
                 "executablePath": app.executable_path,
                 "launchPath": app.launch_path,
                 "isWatched": app.is_watched,
                 "isProcessPathDifferent": app.is_process_path_different,
-                "isPathExist": app.is_path_exist,
+                "isPathExist": app_paths_exist(app.executable_path, app.launch_path),
                 "launchWithLe": bool(app.launch_with_le),
                 "processName": session.process_name,
                 "sessionStartTime": _to_utc_iso(session.session_start_time),
@@ -61,6 +66,18 @@ def get_and_prepare_sync_data():
         return data_to_send, sessions_to_sync
     finally:
         db.close()
+
+def get_pending_sync_count() -> int:
+    db = SessionLocal()
+    try:
+        return int(
+            db.query(ProcessSession)
+            .filter(ProcessSession.synced == False)
+            .count()
+        )
+    finally:
+        db.close()
+
 
 def mark_sessions_as_synced(sessions: List[ProcessSession]):
     if not sessions:
@@ -86,7 +103,8 @@ def _estimate_size(item) -> int:
 def sync_sessions_batched(data_list, sessions_list, token,
                           batch_size: int = 200,
                           max_bytes: int = 4 * 1024 * 1024,
-                          progress_cb=None):
+                          progress_cb=None,
+                          on_auth_expired=None):
     """按“条数 / 字节上限”分批上传会话，每批成功即标记为已同步。
 
     - 任一批失败则停止，返回 (False, 已成功条数)，未成功的留待下一轮重试；
@@ -110,7 +128,10 @@ def sync_sessions_batched(data_list, sessions_list, token,
 
         chunk = data_list[i:j]
         chunk_sessions = sessions_list[i:j]
-        if not send_data_to_api(chunk, "/sync/sessions/", token):
+        send_kwargs = {"device_id": get_device_id()}
+        if on_auth_expired is not None:
+            send_kwargs["on_auth_expired"] = on_auth_expired
+        if not send_data_to_api(chunk, "/sync/sessions/", token, **send_kwargs):
             print(f"[Sync Util] 分批上传在第 {uploaded} 条后失败，剩余将在下一轮重试。")
             return False, uploaded
 
@@ -168,13 +189,87 @@ def mark_daily_as_synced(daily_list: List[AppDailyUsage]):
         db.close()
 
 
+def pull_sessions_from_server(token: str, username: str,
+                              on_auth_expired=None,
+                              progress_cb=None):
+    cursor = sync_state.get_activity_cursor(username)
+    pulled = 0
+    reset_checked = False
+
+    while True:
+        ok, payload, status_code = get_data_from_api(
+            "/sync/sessions/",
+            token,
+            params={"afterId": cursor, "limit": 200},
+            device_id=get_device_id(),
+            on_auth_expired=on_auth_expired,
+        )
+        if not ok:
+            if status_code == 404:
+                return "unsupported", pulled
+            return "failed", pulled
+        if not isinstance(payload, dict):
+            return "failed", pulled
+
+        sessions = payload.get("sessions") or []
+        server_max = int(payload.get("serverMaxCursor") or 0)
+
+        if cursor > server_max and not reset_checked:
+            cursor = 0
+            sync_state.set_activity_cursor(username, cursor)
+            reset_checked = True
+            continue
+
+        db = SessionLocal()
+        next_cursor = cursor
+        try:
+            affected_app_ids = set()
+            for dto in sessions:
+                app_id = sync_merge.merge_remote_session(db, dto)
+                if app_id is not None:
+                    affected_app_ids.add(app_id)
+
+            if affected_app_ids:
+                rebuild_app_usage(db, sorted(affected_app_ids))
+
+            next_cursor = int(payload.get("nextCursor") or cursor)
+            sync_state.set_activity_cursor(username, next_cursor, db=db)
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            print(f"[Sync Util] 合并服务端会话失败: {e}")
+            return "failed", pulled
+        finally:
+            db.close()
+
+        previous_cursor = cursor
+        pulled += len(sessions)
+        cursor = next_cursor
+        if progress_cb:
+            try:
+                progress_cb(pulled)
+            except Exception:
+                pass
+
+        if not payload.get("hasMore") or cursor >= server_max:
+            break
+        if not sessions and next_cursor <= previous_cursor:
+            break
+
+    return "ok", pulled
+
+
 class ApiSyncWorker(QObject):
     finished = Signal()
     status_updated = Signal(str)
+    sync_finished = Signal(bool, str)
+    auth_expired = Signal()
 
-    def __init__(self, token_provider, interval_seconds: int = 60):
+    def __init__(self, token_provider, interval_seconds: int = 60,
+                 username_provider=None):
         super().__init__()
         self._token_provider = token_provider
+        self._username_provider = username_provider
         self.interval = interval_seconds * 1000
         self._timer = None
         self._running = False
@@ -215,6 +310,15 @@ class ApiSyncWorker(QObject):
         # 立即触发一次检查（可选）
         self.perform_sync_check()
 
+    def _finish_sync(self, ok: bool, message: str, record: bool = True):
+        if record:
+            try:
+                sync_state.record_activity_sync_result(ok, message)
+            except Exception as e:
+                print(f"[Sync Service] 记录同步结果失败: {e}")
+        self.status_updated.emit(message)
+        self.sync_finished.emit(ok, message)
+
     @Slot()
     def perform_sync_check(self):
         # 早退条件：如果已停止或已暂停则不执行
@@ -223,41 +327,85 @@ class ApiSyncWorker(QObject):
         print("\n--- [Sync Service] QTimer 触发新一轮后台同步检查 ---")
         token = self._token_provider() if self._token_provider else None
         if not token:
-            self.status_updated.emit("未登录，跳过后台同步。")
+            self._finish_sync(False, "未登录，跳过后台同步。", record=False)
             return
 
-        data_to_send, sessions_to_mark = get_and_prepare_sync_data()
-        if not data_to_send:
-            self.status_updated.emit("后台检查：数据已是最新。")
-        else:
+        auth_state = {"expired": False}
+
+        def _on_auth_expired():
+            if not auth_state["expired"]:
+                auth_state["expired"] = True
+                self.auth_expired.emit()
+
+        username = self._username_provider() if self._username_provider else None
+        if username:
+            account = sync_state.get_activity_account()
+            if account and account != username:
+                if sync_state.count_local_sessions() > 0:
+                    self._finish_sync(
+                        False,
+                        f"本地活动数据属于账号 {account}，当前登录 {username}，已暂停同步。",
+                        record=False,
+                    )
+                    return
+            if account != username:
+                sync_state.set_activity_account(username)
+
+        try:
+            data_to_send, sessions_to_mark = get_and_prepare_sync_data()
+            upload_ok = True
             total = len(data_to_send)
-            self.status_updated.emit(f"后台发现 {total} 个新会话，分批上传中...")
+            if not data_to_send:
+                self.status_updated.emit("后台检查：没有新会话需要上传。")
+            else:
+                self.status_updated.emit(f"后台发现 {total} 个新会话，分批上传中...")
 
-            def _progress(done, tot):
-                self.status_updated.emit(f"后台同步进度：{done}/{tot}")
+                def _progress(done, tot):
+                    self.status_updated.emit(f"后台同步进度：{done}/{tot}")
 
-            ok, uploaded = sync_sessions_batched(
-                data_to_send, sessions_to_mark, token, progress_cb=_progress
-            )
-            if ok:
-                self.status_updated.emit(f"后台成功同步 {uploaded} 个会话。")
-            elif uploaded > 0:
-                self.status_updated.emit(
-                    f"后台同步部分成功（{uploaded}/{total}），剩余将在下一周期重试。"
+                upload_ok, uploaded = sync_sessions_batched(
+                    data_to_send, sessions_to_mark, token, progress_cb=_progress,
+                    on_auth_expired=_on_auth_expired,
                 )
-            else:
-                self.status_updated.emit("后台同步失败，将在下一周期重试。")
+                if upload_ok:
+                    self.status_updated.emit(f"后台成功上传 {uploaded} 个会话。")
+                elif uploaded > 0:
+                    self.status_updated.emit(
+                        f"后台上传部分成功（{uploaded}/{total}），剩余将在下一周期重试。"
+                    )
+                else:
+                    self.status_updated.emit("后台上传失败，将在下一周期重试。")
 
-        # 每日统计同步（在会话之后，确保应用已在服务端创建）
-        daily_data, daily_to_mark = get_and_prepare_daily_data()
-        if daily_data:
-            self.status_updated.emit(f"后台发现 {len(daily_data)} 条每日统计，上传中...")
-            daily_success = send_data_to_api(daily_data, endpoint="/sync/daily/", token=token)
-            if daily_success:
-                mark_daily_as_synced(daily_to_mark)
-                self.status_updated.emit(f"后台成功同步 {len(daily_data)} 条每日统计。")
+            if auth_state["expired"]:
+                self._finish_sync(False, "登录已过期，请重新登录。")
+                return
+
+            def _pull_progress(count):
+                self.status_updated.emit(f"后台正在拉取服务端会话：已合并 {count} 条")
+
+            pull_status, pulled = pull_sessions_from_server(
+                token,
+                username or "default",
+                on_auth_expired=_on_auth_expired,
+                progress_cb=_pull_progress,
+            )
+            if pull_status == "ok":
+                message = f"后台同步完成，拉取 {pulled} 条服务端会话。"
+                ok = upload_ok
+            elif pull_status == "unsupported":
+                message = "服务端不支持拉取，当前仅上传本地会话。"
+                ok = upload_ok
             else:
-                self.status_updated.emit("后台每日统计同步失败，将在下一周期重试。")
+                message = "后台拉取失败，将在下一周期重试。"
+                ok = False
+            if not upload_ok and pull_status == "failed":
+                message = "后台上传和拉取均未完全成功，将在下一周期重试。"
+            elif not upload_ok:
+                message = "后台上传未全部成功，剩余将在下一周期重试。"
+            self._finish_sync(ok, message)
+        except Exception as e:
+            print(f"[Sync Service] 同步异常: {e}")
+            self._finish_sync(False, f"后台同步异常: {e}")
 
     @Slot()  # 这个 stop 必须在 worker 线程中运行（通过 queued connection 调用）
     def stop(self):

@@ -22,9 +22,7 @@ from core.stats import (
 from util.format import format_seconds_to_text
 
 
-class StatsDialog(QDialog):
-    """统计对话框，支持 最近/每月/每周/全部 四种模式切换。"""
-
+class StatsView(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._current_key: str = ""
@@ -32,14 +30,11 @@ class StatsDialog(QDialog):
         self._sort_by_focus = True
         self._period_sort_mode = 0
         self._period_stats: list[PeriodStat] = []
-        self._current_mode = "recent"  # recent / monthly / weekly / all
-
-        self.setWindowTitle("统计")
-        self.resize(900, 600)
+        self._current_mode = "recent"
 
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(12, 12, 12, 12)
-        main_layout.setSpacing(10)
+        main_layout.setContentsMargins(20, 16, 20, 20)
+        main_layout.setSpacing(12)
 
         # ---- 顶部模式切换栏 ----
         mode_bar = QHBoxLayout()
@@ -192,12 +187,6 @@ class StatsDialog(QDialog):
 
         main_layout.addLayout(body, stretch=1)
 
-        # ---- 底部按钮 ----
-        buttons = QDialogButtonBox(QDialogButtonBox.Close)
-        buttons.rejected.connect(self.reject)
-        main_layout.addWidget(buttons)
-
-        # ---- 加载数据 ----
         self._load_period_list()
 
     def _set_mode(self, mode: str):
@@ -430,3 +419,17 @@ class StatsDialog(QDialog):
         chart.legend().setAlignment(Qt.AlignRight)
 
         chart_view.setChart(chart)
+
+class StatsDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("统计")
+        self.resize(960, 680)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.view = StatsView(self)
+        layout.addWidget(self.view, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)

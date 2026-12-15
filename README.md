@@ -92,6 +92,24 @@ Kokoro Journey 是一款个人电脑活动记录与分析工具。它持续记�
 python client/main.py
 ```
 
+### 构建安装包
+
+需要 Python 3.11 与 Inno Setup 6/7。脚本默认在 `.build/venv` 创建隔离环境并按 `client/requirements-build.txt` 安装锁定版本的 Nuitka：
+
+```
+powershell -ExecutionPolicy Bypass -File client/build_release.ps1
+```
+
+常用选项：
+
+- `-SkipBuild`：复用现有 `client/dist`，只重新生成安装包
+- `-SkipInstaller`：只编译客户端
+- `-KeepStage`：保留 Nuitka 中间目录，便于排查构建问题
+- `-KeepInstallers 10`：保留最近 10 个安装包；设为 `0` 表示不自动清理
+- `KOKORO_PYTHON` / `KOKORO_BUILD_ROOT` / `KOKORO_ISCC`：覆盖 Python、构建缓存目录与 ISCC 路径
+
+脚本会生成 `installer_output/KokoroJourneySetup-*.exe` 及对应的 `.sha256`，并在成功后清理临时 stage；构建失败时保留 stage 和上一次可用的 `client/dist`。`.github/workflows/build.yml` 支持手动或推送 `v*` tag 时在 Windows CI 中构建并上传安装包。
+
 ---
 
 ## 项目理念
@@ -123,7 +141,7 @@ Kokoro Journey 将持续演进，计划中的方向包括：
 
 ## 开发状态
 
-当前版本：v1.6.0
+当前版本：v1.7.0
 
 已完成：
 

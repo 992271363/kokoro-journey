@@ -226,16 +226,9 @@ if __name__ == "__main__":
     print(f"[DB] 初始化完成: {db_path} (存在={_db_exists}, {_db_size} 字节)")
 
     # ========================================================
-    # 第四步补充：从冷存储自动恢复死信会话到主队列
-    #
-    # 程序启动意味着运行环境已重置（此前数据库可能因锁定、
-    # 磁盘满等瞬时故障无法写入）。这里把冷存储中已达重试
-    # 上限的会话捞回主队列，重置重试计数，交给后台定时器重试。
+    # 第四步补充：死信改为手动恢复（工具菜单）。
+    # 启动时只补录崩溃检查点，避免永久坏数据每次启动都重试。
     # ========================================================
-    from core.monitor import restore_dead_letter_sessions
-    restored = restore_dead_letter_sessions()
-    if restored:
-        print(f"[Failed Queue] 已自动恢复 {restored} 条死信会话，将在后台重试。")
 
     # 补录上次异常退出时仍在进行中的会话（崩溃检查点）。
     from core.monitor import restore_crashed_sessions
