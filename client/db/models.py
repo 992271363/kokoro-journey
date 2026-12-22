@@ -6,6 +6,7 @@ from sqlalchemy import (
     Integer,
     BigInteger,
     String,
+    Text,
     Date,
     DateTime,
     Boolean,
@@ -398,3 +399,152 @@ class SyncState(Base):
     value = Column(String, nullable=True)
     updated_at = Column(DateTime, nullable=True, default=datetime.datetime.now,
                         onupdate=datetime.datetime.now)
+
+
+class Timeline(Base):
+    __tablename__ = "timelines"
+
+    id = Column(Integer, primary_key=True)
+    uid = Column(String, nullable=False, unique=True, default=generate_uid)
+    title = Column(String, nullable=False, default="默认时间线")
+    description = Column(Text, nullable=True)
+    color = Column(String, nullable=True)
+
+    created_at = Column(DateTime, nullable=False, default=datetime.datetime.now)
+    updated_at = Column(DateTime, nullable=False, default=datetime.datetime.now,
+                        onupdate=datetime.datetime.now)
+    deleted_at = Column(DateTime, nullable=True)
+
+    intervals = relationship(
+        "TimelineInterval",
+        back_populates="timeline",
+        cascade="all, delete-orphan",
+    )
+    markers = relationship(
+        "TimelineMarker",
+        back_populates="timeline",
+        cascade="all, delete-orphan",
+    )
+    sessions = relationship(
+        "TimelineSession",
+        back_populates="timeline",
+        cascade="all, delete-orphan",
+    )
+
+    def __repr__(self):
+        return f"<Timeline(id={self.id}, title='{self.title}')>"
+
+
+class TimelineSession(Base):
+    __tablename__ = "timeline_sessions"
+
+    id = Column(Integer, primary_key=True)
+    timeline_id = Column(
+        Integer,
+        ForeignKey("timelines.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    session_id = Column(
+        Integer,
+        ForeignKey("process_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    created_at = Column(DateTime, nullable=False, default=datetime.datetime.now)
+
+    timeline = relationship("Timeline", back_populates="sessions")
+
+    __table_args__ = (
+        UniqueConstraint("timeline_id", "session_id", name="uq_timeline_session"),
+    )
+
+
+class TimelineInterval(Base):
+    __tablename__ = "timeline_intervals"
+
+    id = Column(Integer, primary_key=True)
+    uid = Column(String, nullable=False, unique=True, default=generate_uid)
+    timeline_id = Column(
+        Integer,
+        ForeignKey("timelines.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    parent_id = Column(
+        Integer,
+        ForeignKey("timeline_intervals.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    session_id = Column(
+        Integer,
+        ForeignKey("process_sessions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    title = Column(String, nullable=True)
+    description = Column(Text, nullable=True)
+    start_at = Column(DateTime, nullable=False, index=True)
+    end_at = Column(DateTime, nullable=True)
+    color = Column(String, nullable=True)
+    status = Column(String, nullable=False, default="active")
+    source = Column(String, nullable=False, default="manual")
+
+    created_at = Column(DateTime, nullable=False, default=datetime.datetime.now)
+    updated_at = Column(DateTime, nullable=False, default=datetime.datetime.now,
+                        onupdate=datetime.datetime.now)
+    deleted_at = Column(DateTime, nullable=True)
+
+    timeline = relationship("Timeline", back_populates="intervals")
+
+    __table_args__ = (
+        CheckConstraint("end_at IS NULL OR end_at >= start_at",
+                        name="ck_timeline_interval_end_after_start"),
+        Index("idx_timeline_interval_time", "timeline_id", "start_at"),
+    )
+
+
+class TimelineMarker(Base):
+    __tablename__ = "timeline_markers"
+
+    id = Column(Integer, primary_key=True)
+    uid = Column(String, nullable=False, unique=True, default=generate_uid)
+    timeline_id = Column(
+        Integer,
+        ForeignKey("timelines.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    session_id = Column(
+        Integer,
+        ForeignKey("process_sessions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    occurred_at = Column(DateTime, nullable=False, index=True)
+    title = Column(String, nullable=True)
+    content = Column(Text, nullable=True)
+    color = Column(String, nullable=True)
+
+    mood_type = Column(String, nullable=True)
+    mood_level = Column(Integer, nullable=True)
+    mood_custom = Column(String, nullable=True)
+
+    screenshot_path = Column(String, nullable=True)
+    source = Column(String, nullable=False, default="manual")
+
+    created_at = Column(DateTime, nullable=False, default=datetime.datetime.now)
+    updated_at = Column(DateTime, nullable=False, default=datetime.datetime.now,
+                        onupdate=datetime.datetime.now)
+    deleted_at = Column(DateTime, nullable=True)
+
+    timeline = relationship("Timeline", back_populates="markers")
+
+    __table_args__ = (
+        CheckConstraint("mood_level IS NULL OR (mood_level >= 1 AND mood_level <= 5)",
+                        name="ck_timeline_marker_mood_level"),
+        Index("idx_timeline_marker_time", "timeline_id", "occurred_at"),
+    )

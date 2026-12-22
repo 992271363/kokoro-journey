@@ -23,6 +23,12 @@ _SVG = {
         <circle cx="12" cy="12" r="8"/>
         <path d="M12 4v8l6 3"/>
     """,
+    "timeline": """
+        <path d="M5 4v16"/>
+        <circle cx="5" cy="8" r="2"/>
+        <circle cx="5" cy="16" r="2"/>
+        <path d="M9 8h10M9 16h7"/>
+    """,
     "cloud": """
         <path d="M7 18h10a4 4 0 0 0 .7-7.94A6 6 0 0 0 6.2 9.2 3.5 3.5 0 0 0 7 18Z"/>
     """,

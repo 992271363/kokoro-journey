@@ -83,6 +83,7 @@ class Sidebar(QFrame):
         self.nav_apps = self._add_nav(root, "工作台", "apps", "应用记录")
         self.nav_stats = self._add_nav(root, "洞察", "chart", "统计")
         self.nav_analysis = self._add_nav(root, "", "analysis", "分析")
+        self.nav_timeline = self._add_nav(root, "", "timeline", "时间线")
         self.nav_apps.setChecked(True)
 
         root.addStretch(1)
@@ -131,7 +132,8 @@ class Sidebar(QFrame):
 
     @staticmethod
     def _key_for(text: str) -> str:
-        return {"应用记录": "apps", "统计": "stats", "分析": "analysis"}.get(text, text)
+        return {"应用记录": "apps", "统计": "stats", "分析": "analysis",
+                "时间线": "timeline"}.get(text, text)
 
     def set_page(self, key: str) -> None:
         for name, button in self._nav_buttons.items():

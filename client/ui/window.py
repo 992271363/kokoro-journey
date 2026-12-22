@@ -367,6 +367,7 @@ class Mywindow(QMainWindow):
         add("act_pick_window", "拾取窗口", self.start_pick_window)
         add("act_stats", "统计", self.open_stats, "Ctrl+T")
         add("act_analysis", "分析", self.open_analysis, "Ctrl+Shift+T")
+        add("act_timeline", "时间线", self.open_timeline)
         add("act_ai", "AI 评价", self.open_ai_review)
         add("act_groups", "分组管理…", self._open_group_dialog)
         add("act_zoom_dialog", "调整缩放…", lambda: ZoomDialog(self, self).exec())
@@ -408,7 +409,7 @@ class Mywindow(QMainWindow):
             "sidebar", "topbar", "_pages", "_apps_page", "_filter_bar",
             "_table_container", "tableWidget", "_empty_page", "_empty_icon",
             "_empty_title", "_empty_hint", "_empty_add_btn", "_table_stack",
-            "_toolbar", "_stats_page", "_analysis_page", "_more_menu",
+            "_toolbar", "_stats_page", "_analysis_page", "_timeline_page", "_more_menu",
             "_table_shadow", "_group_btn_container", "_group_btn_layout",
             "group_buttons", "_btn_group_all", "_btn_group_overflow",
             "_btn_manage", "_hidden_group_buttons", "search_edit",
@@ -539,6 +540,7 @@ class Mywindow(QMainWindow):
 
         self._stats_page = None
         self._analysis_page = None
+        self._timeline_page = None
 
         self._more_menu = QMenu(self)
         self._build_more_menu(self._more_menu)
@@ -668,6 +670,7 @@ class Mywindow(QMainWindow):
 
         self._stats_page = None
         self._analysis_page = None
+        self._timeline_page = None
         self.menuBar().setVisible(True)
         QTimer.singleShot(0, self._schedule_toolbar_relayout)
 
@@ -1026,6 +1029,8 @@ class Mywindow(QMainWindow):
                 self.open_stats()
             elif key == "analysis":
                 self.open_analysis()
+            elif key == "timeline":
+                self.open_timeline()
             return
         if key == "stats":
             widget = self._ensure_stats_page()
@@ -1035,12 +1040,18 @@ class Mywindow(QMainWindow):
             widget = self._ensure_analysis_page()
             title, subtitle = "分析", "查看使用趋势与分布"
             show_search = show_actions = False
+        elif key == "timeline":
+            widget = self._ensure_timeline_page()
+            title, subtitle = "时间线", "记录过程、节点与专注时间"
+            show_search = show_actions = False
         else:
             widget = self._apps_page
             title, subtitle = "应用记录", "查看已监控应用的使用情况"
             show_search = show_actions = True
-        key = key if key in ("apps", "stats", "analysis") else "apps"
+        key = key if key in ("apps", "stats", "analysis", "timeline") else "apps"
         self._pages.setCurrentWidget(widget)
+        if key == "timeline" and hasattr(widget, "reload"):
+            widget.reload()
         self.sidebar.set_page(key)
         self.topbar.set_page(title, subtitle, show_search, show_actions)
 
@@ -1058,12 +1069,20 @@ class Mywindow(QMainWindow):
             self._pages.addWidget(self._analysis_page)
         return self._analysis_page
 
+    def _ensure_timeline_page(self):
+        if self._timeline_page is None:
+            from ui.timeline import TimelinePage
+            self._timeline_page = TimelinePage(self._pages)
+            self._pages.addWidget(self._timeline_page)
+        return self._timeline_page
+
     def _build_more_menu(self, menu):
         menu.addAction(self.act_add_app)
         menu.addAction(self.act_pick_window)
         menu.addSeparator()
         menu.addAction(self.act_stats)
         menu.addAction(self.act_analysis)
+        menu.addAction(self.act_timeline)
         menu.addAction(self.act_ai)
         menu.addAction(self.act_groups)
         menu.addAction(self.act_zoom_dialog)
@@ -2083,6 +2102,13 @@ class Mywindow(QMainWindow):
             AnalysisDialog(self).exec()
             return
         self._on_nav_page("analysis")
+
+    def open_timeline(self):
+        if self.is_classic_ui():
+            from ui.timeline import TimelineDialog
+            TimelineDialog(self).exec()
+            return
+        self._on_nav_page("timeline")
 
     def open_ai_review(self):
         AiReviewDialog(parent=self).exec()

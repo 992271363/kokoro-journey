@@ -8,7 +8,7 @@ from typing import Optional
 from db.database import SessionLocal, db_path
 from db.models import (
     WatchedApplication, AppUsageSummary, AppDailyUsage,
-    ProcessSession, FocusActivity
+    ProcessSession, FocusActivity, Timeline
 )
 from util.path import app_paths_exist, get_data_dir, normalize_exe_path
 
@@ -38,6 +38,14 @@ def _apply_imported_uid(db, app, raw_uid, stats) -> None:
 
 def _failed_sessions_path() -> str:
     return os.path.join(get_data_dir(), "failed_sessions.json")
+
+
+def _has_timeline_data() -> bool:
+    db = SessionLocal()
+    try:
+        return db.query(Timeline.id).first() is not None
+    finally:
+        db.close()
 
 
 def _backup_db() -> str:
@@ -71,6 +79,8 @@ def export_data(filepath: str, format_type: str) -> tuple[bool, str]:
             return False, f"导出失败: {e}"
 
     elif format_type == "json":
+        if _has_timeline_data():
+            return False, "检测到时间线数据：请改用 .db 或 .zip 导出，避免 JSON 丢失时间线。"
         try:
             data = _build_export_json()
             with open(filepath, "w", encoding="utf-8") as f:
@@ -181,6 +191,8 @@ def import_data(filepath: str) -> tuple[bool, str]:
             return True, f"已导入数据库文件（已备份: {bak}）"
 
         elif ext == ".json":
+            if _has_timeline_data():
+                return False, "检测到时间线数据：请改用 .db 导出/导入，避免 JSON 导入清空时间线。"
             with open(filepath, "r", encoding="utf-8") as f:
                 data = json.load(f)
             _import_from_json(data)
@@ -197,6 +209,8 @@ def import_data(filepath: str) -> tuple[bool, str]:
                     os.rename(tmp, db_path)
                     return True, f"已导入 ZIP 中的数据库（已备份: {bak}）"
                 elif "database.json" in names:
+                    if _has_timeline_data():
+                        return False, "检测到时间线数据：请改用含 local_client.db 的 ZIP，避免 JSON 导入清空时间线。"
                     with zf.open("database.json") as f:
                         data = json.load(f)
                     _import_from_json(data)
