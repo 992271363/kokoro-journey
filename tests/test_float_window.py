@@ -521,5 +521,73 @@ check("关闭自动收设置已读取", fw._auto_collapse is False)
 fw.set_enabled(False)
 check("轮询定时器随禁用停止", not fw._hover_timer.isActive())
 
+# ---- 悬停动作圆钮 ----
+from PySide6.QtTest import QTest
+from PySide6.QtCore import QPointF
+
+fw.set_enabled(True)
+app.processEvents()
+fw._hover_timer.stop()
+fw._menu_timer.stop()
+fw._hide_hover_actions()
+
+check("圆钮延迟为 0.5 秒", fw._menu_timer.interval() == 500)
+fw._hover_update(fw.geometry().center())
+check("悬停启动圆钮计时", fw._menu_timer.isActive())
+fw._hover_update(QPoint(fw.geometry().right() + 200, fw.geometry().bottom() + 200))
+check("移出取消圆钮计时", not fw._menu_timer.isActive())
+
+fw._hover_update(fw.geometry().center())
+fw._show_hover_actions()
+app.processEvents()
+check("超过延迟显示 4 个圆钮",
+      fw._actions_visible and len(fw._action_button_rects) == 4)
+_main_h = fw._metrics()[7]
+check("圆钮位于悬浮窗下方",
+      all(rect.top() >= _main_h for _key, _label, rect in fw._action_button_rects))
+check("圆钮都在窗口内",
+      all(0 <= rect.left() and rect.right() <= fw.width()
+          and 0 <= rect.top() and rect.bottom() <= fw.height()
+          for _key, _label, rect in fw._action_button_rects))
+
+_key, _label, _rect = fw._action_button_rects[0]
+fw._hover_update(fw.mapToGlobal(_rect.center().toPoint()))
+check("圆钮 hover 高亮", fw._hovered_action == _key)
+
+_actions = []
+_activated = []
+fw.action_requested.connect(lambda key: _actions.append(key))
+fw.activated.connect(lambda: _activated.append(True))
+QTest.mouseClick(fw, Qt.LeftButton, Qt.NoModifier, _rect.center().toPoint())
+app.processEvents()
+check("点击圆钮发出占位动作", _actions == [_key])
+check("点击圆钮不打开主窗口", _activated == [])
+
+fw.on_paused(True)
+check("暂停后第一个圆钮显示恢复",
+      fw._action_button_rects[0][1] == "恢复")
+fw.on_paused(False)
+
+_img_actions = fw.grab().toImage()
+check("圆钮模式可正常绘制",
+      not _img_actions.isNull() and _img_actions.height() == fw.height())
+
+fw._hover_update(QPoint(fw.geometry().right() + 200, fw.geometry().bottom() + 200))
+check("移出后隐藏圆钮", not fw._actions_visible)
+
+# 贴底显示时临时上移，隐藏后恢复原位
+_r = fw._screen_available()
+fw._collapsed = False
+fw._apply_geometry()
+fw.move(_r.left() + 10, _r.bottom() - fw._metrics()[7] + 1)
+_origin = fw.pos()
+fw._show_hover_actions()
+check("贴底时圆钮窗口上移", fw.y() < _origin.y())
+fw._hide_hover_actions()
+check("隐藏圆钮后位置恢复", fw.pos() == _origin)
+
+fw.set_enabled(False)
+check("禁用悬浮窗隐藏圆钮", not fw._actions_visible)
+
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

@@ -48,12 +48,24 @@ _STATE_COLORS = {
 _RECT_CORNER = 12.0
 _TEXT_RIGHT_PAD = _RECT_CORNER + 4.0   # 圆角半径 + 4px 余量
 
+_ACTION_ITEMS = (
+    ("pause", "暂停"),
+    ("sync", "同步"),
+    ("stats", "统计"),
+    ("settings", "设置"),
+)
+_ACTION_DIAMETER = 26.0
+_ACTION_GAP = 8.0
+_ACTION_TOP_GAP = 6.0
+_HOVER_ACTION_DELAY_MS = 500
+
 
 class FloatWindow(QWidget):
     """悬浮信息窗（左圆角方形 + 右矩形）。"""
 
     activated = Signal()          # 左键单击
     request_settings = Signal()   # 右键“悬浮窗设置...”
+    action_requested = Signal(str)  # 悬浮圆钮占位动作
     _topmost_trigger = Signal()   # 系统窗口事件命中后，转投 UI 线程重新夺顶
 
     def __init__(self, parent=None, app_icon: Optional[QIcon] = None):
@@ -98,6 +110,13 @@ class FloatWindow(QWidget):
         self._icon = QIcon(app_icon) if app_icon is not None else QIcon()
         self._lines = ("无焦点", "--", "--")
 
+        # ---- 悬停动作圆钮 ----
+        self._actions_visible = False
+        self._action_button_rects = []
+        self._hovered_action = None
+        self._action_pressed = False
+        self._actions_origin_pos = None
+
         # ---- 前台解析 & 监控数据缓存 ----
         self._latest_status: dict = {}
         self._fg_path = ""
@@ -134,6 +153,11 @@ class FloatWindow(QWidget):
         self._hover_timer.setInterval(100)
         self._hover_timer.timeout.connect(lambda: self._hover_update(QCursor.pos()))
 
+        self._menu_timer = QTimer(self)
+        self._menu_timer.setSingleShot(True)
+        self._menu_timer.setInterval(_HOVER_ACTION_DELAY_MS)
+        self._menu_timer.timeout.connect(self._show_hover_actions)
+
     # ------------------------------------------------------------------ API
     def set_app_name_provider(self, provider: Callable[[str], str]):
         self._name_provider = provider
@@ -149,9 +173,13 @@ class FloatWindow(QWidget):
 
     def on_paused(self, is_paused: bool):
         self._paused = bool(is_paused)
+        if self._actions_visible:
+            self._action_button_rects = self._compute_action_rects()
         self._refresh_display()
 
     def apply_settings(self):
+        if getattr(self, "_actions_visible", False):
+            self._hide_hover_actions()
         s = Settings()
         self._scale = max(0.6, min(2.0, int(s.get("floatWindowScale", 100)) / 100.0))
         self._opacity = max(0.3, min(1.0, int(s.get("floatWindowOpacity", 100)) / 100.0))
@@ -185,6 +213,8 @@ class FloatWindow(QWidget):
             self._hover_timer.start()
             self._sync_topmost()
         else:
+            self._menu_timer.stop()
+            self._hide_hover_actions()
             if self._collapsed:
                 self._expand()
             self._fs_timer.stop()
@@ -196,6 +226,8 @@ class FloatWindow(QWidget):
     def set_pick_mode(self, on: bool):
         self._pick_mode = bool(on)
         if self._pick_mode:
+            self._menu_timer.stop()
+            self._hide_hover_actions()
             self.hide()
         else:
             self._update_visibility()
@@ -398,6 +430,30 @@ class FloatWindow(QWidget):
         h = d + 2 * margin
         return s, d, rh, rx, rw, margin, int(round(w)), int(round(h))
 
+    def _action_metrics(self):
+        s = self._scale
+        diameter = _ACTION_DIAMETER * s
+        gap = _ACTION_GAP * s
+        top_gap = _ACTION_TOP_GAP * s
+        row_w = len(_ACTION_ITEMS) * diameter + (len(_ACTION_ITEMS) - 1) * gap
+        return diameter, gap, top_gap, row_w
+
+    def _action_row_rect(self) -> QRectF:
+        diameter, _, top_gap, row_w = self._action_metrics()
+        _, _, _, _, _, _, main_w, main_h = self._metrics()
+        return QRectF((main_w - row_w) / 2.0, main_h + top_gap, row_w, diameter)
+
+    def _compute_action_rects(self):
+        diameter, gap, _, _ = self._action_metrics()
+        row = self._action_row_rect()
+        rects = []
+        for i, (key, label) in enumerate(_ACTION_ITEMS):
+            if key == "pause" and self._paused:
+                label = "恢复"
+            rect = QRectF(row.x() + i * (diameter + gap), row.y(), diameter, diameter)
+            rects.append((key, label, rect))
+        return rects
+
     def _apply_geometry(self):
         if self._collapsed:
             t, l = self._collapse_metrics()
@@ -405,7 +461,63 @@ class FloatWindow(QWidget):
             self.setFixedSize(int(round(w)), int(round(h)))
             return
         _, _, _, _, _, _, w, h = self._metrics()
+        if self._actions_visible:
+            diameter, _, top_gap, _ = self._action_metrics()
+            h += int(round(top_gap + diameter))
         self.setFixedSize(w, h)
+
+    # ---- 悬停动作圆钮 ----
+    def _show_hover_actions(self):
+        if (not self._enabled or self._pick_mode or self._dragging
+                or self._suppress_collapse or self._collapsed or self._actions_visible):
+            return
+        self._actions_visible = True
+        self._actions_origin_pos = QPoint(self.x(), self.y())
+        self._action_button_rects = self._compute_action_rects()
+        self._apply_geometry()
+        self._ensure_actions_on_screen()
+        self.update()
+
+    def _hide_hover_actions(self, restore_pos: bool = True):
+        if not self._actions_visible:
+            self._hovered_action = None
+            self._action_pressed = False
+            return
+        self._actions_visible = False
+        self._hovered_action = None
+        self._action_pressed = False
+        self._action_button_rects = []
+        self._apply_geometry()
+        if restore_pos and self._actions_origin_pos is not None:
+            self.move(self._actions_origin_pos)
+        self._actions_origin_pos = None
+        self._clamp_to_screen()
+        self.update()
+
+    def _ensure_actions_on_screen(self):
+        if not self._actions_visible:
+            return
+        r = self._screen_available()
+        overflow = self.y() + self.height() - (r.bottom() + 1)
+        if overflow > 0:
+            self.move(self.x(), self.y() - overflow)
+        if self.x() + self.width() > r.right() + 1:
+            self.move(r.right() - self.width() + 1, self.y())
+        if self.x() < r.left():
+            self.move(r.left(), self.y())
+
+    def _action_at(self, x: float, y: float):
+        for key, label, rect in self._action_button_rects:
+            if rect.contains(x, y):
+                return key, label
+        return None, None
+
+    def _update_hovered_action(self, pos: QPoint):
+        local = self.mapFromGlobal(pos)
+        key, _ = self._action_at(local.x(), local.y())
+        if key != self._hovered_action:
+            self._hovered_action = key
+            self.update()
 
     # ---- 收起：贴边薄梯形 ----
     def _collapse_metrics(self):
@@ -450,6 +562,8 @@ class FloatWindow(QWidget):
     def _collapse(self, edge: str):
         if not edge:
             return
+        self._menu_timer.stop()
+        self._hide_hover_actions()
         if not self._collapsed:
             self._expanded_pos = self.pos()
         self._collapse_edge = edge
@@ -547,6 +661,8 @@ class FloatWindow(QWidget):
             self._topmost_timer.stop()
 
     def closeEvent(self, event):
+        self._menu_timer.stop()
+        self._hide_hover_actions()
         self._topmost_timer.stop()
         if self._watcher is not None:
             self._watcher.stop()
@@ -581,6 +697,11 @@ class FloatWindow(QWidget):
             "text": QColor(15, 23, 42),
             "muted": QColor(100, 116, 139),
         }
+
+    def _accent_color(self):
+        if resolve_ui_style() == "modern":
+            return QColor(palette_for(is_dark_theme())["accent"])
+        return QColor("#3b82f6")
 
     def _state_color(self):
         state = self._state if self._state in _STATE_COLORS else "none"
@@ -715,7 +836,38 @@ class FloatWindow(QWidget):
                    Qt.AlignLeft | Qt.AlignVCenter, "本次焦点 " + focus_text)
         p.drawText(QRectF(text_x, ry + 2 * line_h, text_w, line_h),
                    Qt.AlignLeft | Qt.AlignVCenter, "本次运行 " + run_text)
+        if self._actions_visible:
+            self._paint_actions(p, colors)
         p.end()
+
+    def _paint_actions(self, p: QPainter, colors):
+        if not self._action_button_rects:
+            self._action_button_rects = self._compute_action_rects()
+        s = self._scale
+        font = QFont(self.font())
+        font.setPointSizeF(max(6.5, 8.0 * s))
+        font.setBold(True)
+        fm = QFontMetrics(font)
+        for key, label, rect in self._action_button_rects:
+            hovered = key == self._hovered_action
+            if hovered:
+                accent = self._accent_color()
+                fill = QColor(accent)
+                fill.setAlpha(55)
+                pen = QPen(accent, max(1.0, 1.2 * s))
+                text_color = colors["text"]
+            else:
+                fill = QColor(colors["bg"])
+                fill.setAlpha(255)
+                pen = QPen(colors["border"], 1.0)
+                text_color = colors["muted"]
+            p.setBrush(fill)
+            p.setPen(pen)
+            p.drawEllipse(rect.adjusted(0.5, 0.5, -0.5, -0.5))
+            p.setFont(font)
+            p.setPen(text_color)
+            shown = fm.elidedText(label, Qt.ElideRight, int(rect.width() - 6 * s))
+            p.drawText(rect, Qt.AlignCenter, shown)
 
     def _paint_collapsed(self, p: QPainter):
         """收起态：贴边薄梯形 + 指向屏幕内侧（与吸附相反）的箭头。"""
@@ -789,7 +941,7 @@ class FloatWindow(QWidget):
             self._ensure_topmost()
 
     def _hover_update(self, pos: QPoint):
-        """按全局光标位置维护悬停展开/收起（由 _hover_timer 轮询驱动）。
+        """按全局光标位置维护悬停展开、动作圆钮与收起。
 
         不用 enter/leave：窗口缩放会触发系统鼠标跟踪重置而误发 leave，
         导致“收起→标签回到光标下→展开→leave”的无限抖动。轮询基于光标
@@ -797,24 +949,44 @@ class FloatWindow(QWidget):
         """
         if not self._enabled or self._pick_mode or self._dragging or self._suppress_collapse:
             return
-        if not self._auto_collapse or not self.isVisible():
+        if not self.isVisible():
             return
         inside = self.geometry().contains(pos)
-        if self._collapsed:
-            if inside:
+        if inside:
+            if self._collapsed and self._auto_collapse:
                 self._expand()
                 self._hover_expanded = True
-        elif self._hover_expanded and not inside:
-            self._collapse(self._collapse_edge)
+            if self._actions_visible:
+                self._update_hovered_action(pos)
+            elif not self._collapsed and not self._menu_timer.isActive():
+                self._menu_timer.start()
+        else:
+            self._menu_timer.stop()
+            if self._actions_visible:
+                self._hide_hover_actions()
+            if self._auto_collapse and self._hover_expanded and not self._collapsed:
+                self._collapse(self._collapse_edge)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            if self._actions_visible:
+                pos = event.position()
+                key, _ = self._action_at(pos.x(), pos.y())
+                if key:
+                    self._action_pressed = True
+                    self.action_requested.emit(key)
+                    event.accept()
+                    return
+                self._menu_timer.stop()
+                self._hide_hover_actions(restore_pos=False)
             self._dragging = True
             self._moved = False
             self._press_pos = event.position().toPoint()
             self._last_global = event.globalPosition().toPoint()
             event.accept()
         elif event.button() == Qt.RightButton:
+            self._menu_timer.stop()
+            self._hide_hover_actions()
             self._show_menu(event.globalPosition().toPoint())
             event.accept()
 
@@ -830,6 +1002,10 @@ class FloatWindow(QWidget):
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.LeftButton:
+            return
+        if self._action_pressed:
+            self._action_pressed = False
+            event.accept()
             return
         was_drag = self._moved
         self._dragging = False
@@ -847,6 +1023,8 @@ class FloatWindow(QWidget):
         event.accept()
 
     def _show_menu(self, global_pos):
+        self._menu_timer.stop()
+        self._hide_hover_actions()
         if self._collapsed:
             self._expand()
         menu = QMenu(self)
