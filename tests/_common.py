@@ -42,6 +42,7 @@ def _cleanup_tmp_dirs():
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("KOKORO_DISABLE_GLOBAL_HOTKEY", "1")
 # 保留真实用户目录（迁移测试需要复制它作为“旧数据”样本）
 REAL_LOCALAPPDATA = os.environ.get("LOCALAPPDATA")
 # 隔离：测试绝不读写真实用户数据/设置

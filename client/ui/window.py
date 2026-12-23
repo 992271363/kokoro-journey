@@ -930,6 +930,8 @@ class Mywindow(QMainWindow):
             self.open_settings_dialog()
 
     def _setup_global_hotkey(self):
+        if os.environ.get("KOKORO_DISABLE_GLOBAL_HOTKEY") == "1":
+            return
         try:
             self._global_hotkey = GlobalHotkey(
                 QApplication.instance(),
