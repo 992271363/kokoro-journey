@@ -143,6 +143,16 @@ entries = tl.get_timeline_entries(t1["id"])
 check("区间外节点进入未归属区",
       any(x["id"] == outside["id"] for x in entries["markers"]))
 
+mood = tl.add_marker(t1["id"], title="心情", mood_type="joy", mood_score=7.26)
+check("心情程度按 0.5 归一", mood["mood_score"] == 7.5)
+clamped = tl.add_marker(t1["id"], title="越界", mood_type="joy", mood_score=12)
+check("心情程度上限 10", clamped["mood_score"] == 10.0)
+tl.update_marker(mood["id"], mood_type="")
+entries = tl.get_timeline_entries(t1["id"])
+cleared = next(x for x in entries["markers"] if x["id"] == mood["id"])
+check("清除心情同时清空程度", cleared["mood_type"] is None
+      and cleared["mood_score"] is None)
+
 # --- 4) 专注并集 / 空档 / 按应用明细 ---
 app_a = make_app("app_a")
 app_b = make_app("app_b")
@@ -169,13 +179,25 @@ check("时间点命中专注区间", point is not None and point["app_id"] == ap
 check("时间点无记录返回 None",
       tl.focus_for_point(d - datetime.timedelta(minutes=1)) is None)
 
-# --- 5) 会话关联与回填 ---
-m2 = tl.add_marker(t2["id"], at=d + datetime.timedelta(minutes=5), title="关联")
+# --- 5) 会话关联与回填（按 UID，不按时间）---
+db = SessionLocal()
+try:
+    sess_a_uid = db.query(ProcessSession.session_uid).filter_by(id=sess_a).scalar()
+finally:
+    db.close()
+m2 = tl.add_marker(t2["id"], at=d + datetime.timedelta(minutes=5), title="关联",
+                   source_session_uid=sess_a_uid)
 linked = tl.reconcile_timeline_sessions(t2["id"])
 check("会话关联表已补记录", linked >= 1 and sess_a in tl.timeline_session_ids(t2["id"]))
 entries2 = tl.get_timeline_entries(t2["id"])
-check("节点 session_id 已回填",
-      entries2["markers"][0]["session_id"] is not None)
+check("节点 session_id 已按 UID 回填",
+      entries2["markers"][0]["session_id"] == sess_a)
+
+m3 = tl.add_marker(t2["id"], at=d + datetime.timedelta(minutes=5), title="仅时间相同")
+tl.reconcile_timeline_sessions(t2["id"])
+entries3 = tl.get_timeline_entries(t2["id"])
+only_time = next(x for x in entries3["markers"] if x["id"] == m3["id"])
+check("仅时间重叠不会自动关联", only_time["session_id"] is None)
 
 # --- 6) JSON 导入保护 ---
 tmp = _common.tmpdir("timeline_import_")

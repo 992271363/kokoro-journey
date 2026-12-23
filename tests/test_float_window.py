@@ -563,9 +563,13 @@ app.processEvents()
 check("点击圆钮发出占位动作", _actions == [_key])
 check("点击圆钮不打开主窗口", _activated == [])
 
+check("四个圆钮都有图标",
+      all(fw._action_icon_name(k) for k, _l, _r in fw._action_button_rects))
+check("暂停前第一个圆钮为暂停图标", fw._action_icon_name("pause") == "pause")
 fw.on_paused(True)
 check("暂停后第一个圆钮显示恢复",
       fw._action_button_rects[0][1] == "恢复")
+check("暂停后第一个圆钮为播放图标", fw._action_icon_name("pause") == "play")
 fw.on_paused(False)
 
 _img_actions = fw.grab().toImage()

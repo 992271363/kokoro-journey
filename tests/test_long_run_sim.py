@@ -99,12 +99,19 @@ monitor.datetime = FakeDateTimeModule
 check("检查点只有 1 个活跃会话", len(snap_list) == 1)
 
 snap = snap_list[0]
+check("检查点保留活动会话 UID", snap.get("session_uid") == session.session_uid)
 check("检查点保留 23 段已闭合区间 + 1 段进行中",
       len(snap["focus_intervals"]) == 23 and snap["open_focus_title"] == "窗口-23")
 check("检查点体积不随运行时长膨胀",
       len(json.dumps(snap, ensure_ascii=False).encode("utf-8")) < 16384)
 check("24 小时模拟在 20 秒内完成", elapsed < 20.0)
 check("24 小时模拟内存增长 < 8MB", mem_growth < 8 * 1024 * 1024)
+
+statuses = []
+worker.status_updated.connect(lambda data: statuses.append(data))
+worker._emit_status()
+check("状态数据带活动会话 UID",
+      bool(statuses) and statuses[-1][exe_path].get("session_uid") == session.session_uid)
 
 worker._save_session(session)
 
@@ -114,6 +121,7 @@ try:
     summary = db.query(AppUsageSummary).filter_by(application_id=watched.id).first()
     daily = db.query(AppDailyUsage).filter_by(application_id=watched.id) \
         .order_by(AppDailyUsage.date).all()
+    saved_session = db.query(ProcessSession).filter_by(summary_id=summary.id).first()
     activities = db.query(FocusActivity).join(
         ProcessSession, FocusActivity.session_id == ProcessSession.id
     ).filter(ProcessSession.summary_id == summary.id).count()
@@ -131,6 +139,8 @@ check("跨天专注按时长比例拆分", focuses == [57600, 28800])
 check("日统计总和与会话一致",
       sum(lifetimes) == 86400 and sum(focuses) == 86400)
 check("24 段焦点区间全部落库", activities == 24)
+check("入库会话沿用活动会话 UID",
+      saved_session is not None and saved_session.session_uid == session.session_uid)
 
 print(f"[INFO] 模拟耗时 {elapsed:.2f}s，内存增长 {mem_growth / 1024 / 1024:.2f}MB")
 print("ALL PASS" if ok else "SOME FAILED")

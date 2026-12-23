@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 from db.repository import AppRepository
 from ui.table import AppTableManager
 from core.controller import MonitorController
+from core.hotkey import DEFAULT_CAPTURE_HOTKEY, GlobalHotkey
 from core.sync_controller import SyncController
 from util.config import Settings
 from ui.settings import CloseAskDialog, SettingsDialog, ZoomDialog
@@ -270,6 +271,9 @@ class Mywindow(QMainWindow):
         self._spacers = []
         self._is_closing = False
         self._overlay = None
+        self._global_hotkey = None
+        self._capture_dialog = None
+        self._latest_monitor_status = {}
         self._ui_style = resolve_ui_style()
         self._ui_actions = []
         self._create_actions()
@@ -291,6 +295,7 @@ class Mywindow(QMainWindow):
         QApplication.instance().installEventFilter(self)
 
         self.monitor_controller = MonitorController(self)
+        self.monitor_controller.status_updated.connect(self._on_monitor_status)
         self.monitor_controller.status_updated.connect(self.table_manager.update_status)
         self.monitor_controller.session_finished.connect(self._on_session_finished)
         self.monitor_controller.session_save_failed.connect(self._on_session_save_failed)
@@ -320,6 +325,7 @@ class Mywindow(QMainWindow):
         # ---- 系统托盘 ----
         self._setup_tray_icon()
         self._setup_float_window()
+        self._setup_global_hotkey()
 
         # ---- 运行统计 ----
         self._app_start_time = datetime.datetime.now()
@@ -415,7 +421,7 @@ class Mywindow(QMainWindow):
             "_btn_manage", "_hidden_group_buttons", "search_edit",
             "pushButton_procs", "btn_crosshair", "btn_monitor_toggle",
             "account_button", "settings_button", "btn_stats", "btn_analysis",
-            "btn_ai",
+            "btn_timeline", "btn_ai",
         ):
             if hasattr(self, name):
                 obj = getattr(self, name)
@@ -637,6 +643,13 @@ class Mywindow(QMainWindow):
         toolbar.addWidget(self.btn_analysis)
         toolbar.addWidget(self._add_spacer(3))
 
+        self.btn_timeline = QPushButton("时间线")
+        self.btn_timeline.setToolTip("记录时间节点、区间与专注过程")
+        self.btn_timeline.setFixedHeight(48)
+        self.btn_timeline.clicked.connect(self.open_timeline)
+        toolbar.addWidget(self.btn_timeline)
+        toolbar.addWidget(self._add_spacer(3))
+
         self.btn_ai = QPushButton("AI 评价")
         self.btn_ai.setToolTip("让 AI 点评你的使用习惯与常用软件")
         self.btn_ai.setFixedHeight(48)
@@ -686,6 +699,7 @@ class Mywindow(QMainWindow):
         vm = mb.addMenu("视图")
         vm.addAction(self.act_stats)
         vm.addAction(self.act_analysis)
+        vm.addAction(self.act_timeline)
         vm.addAction(self.act_ai)
         vm.addAction(self.act_groups)
         vm.addAction(self.act_zoom_dialog)
@@ -880,6 +894,7 @@ class Mywindow(QMainWindow):
         self.float_window.set_app_name_provider(self._float_app_name)
         self.float_window.activated.connect(self._tray_show_window)
         self.float_window.request_settings.connect(self.open_settings_dialog)
+        self.float_window.action_requested.connect(self._on_float_action)
 
         self.monitor_controller.status_updated.connect(self.float_window.on_status)
         self.monitor_controller.user_went_idle.connect(lambda: self.float_window.on_idle(True))
@@ -888,6 +903,92 @@ class Mywindow(QMainWindow):
         if not self._settings.get("monitorEnabled", True):
             self.float_window.on_paused(True)
         self.apply_float_window_settings()
+
+    def _on_float_action(self, key: str):
+        fw = getattr(self, "float_window", None)
+        if key == "pause":
+            self._toggle_monitor()
+        elif key == "sync":
+            if not self.token:
+                if fw is not None:
+                    fw.dismiss_actions()
+                self.open_login_dialog()
+                return
+            self.run_immediate_sync()
+        elif key == "record":
+            if fw is not None:
+                fw.dismiss_actions()
+            self._open_quick_capture()
+        elif key == "stats":
+            if fw is not None:
+                fw.dismiss_actions()
+            self._tray_show_window()
+            self.open_stats()
+        elif key == "settings":
+            if fw is not None:
+                fw.dismiss_actions()
+            self.open_settings_dialog()
+
+    def _setup_global_hotkey(self):
+        try:
+            self._global_hotkey = GlobalHotkey(
+                QApplication.instance(),
+                DEFAULT_CAPTURE_HOTKEY,
+                parent=self,
+            )
+            self._global_hotkey.activated.connect(self._open_quick_capture)
+            self._global_hotkey.register()
+        except Exception as e:
+            print(f"[Hotkey] 注册全局热键失败: {e}")
+            self._global_hotkey = None
+
+    def _on_monitor_status(self, status_data: dict):
+        self._latest_monitor_status = status_data or {}
+
+    def _focused_live_session(self):
+        for path, data in self._latest_monitor_status.items():
+            if data.get("is_focused") and data.get("session_uid"):
+                return {
+                    "session_uid": data["session_uid"],
+                    "exe_path": path,
+                    "name": data.get("name") or path,
+                    "start_time": data.get("start_time"),
+                    "runtime_seconds": int(data.get("runtime_seconds") or 0),
+                    "focus": int(data.get("focus") or 0),
+                }
+        return None
+
+    def _open_quick_capture(self):
+        if self._capture_dialog is not None:
+            self._capture_dialog.raise_()
+            self._capture_dialog.activateWindow()
+            return
+        from ui.timeline_capture import TimelineCaptureDialog
+
+        dialog = TimelineCaptureDialog(None, live_session=self._focused_live_session())
+        dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+        dialog.finished.connect(
+            lambda result, d=dialog: self._on_capture_finished(d, result))
+        self._capture_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_capture_finished(self, dialog, result):
+        if self._capture_dialog is dialog:
+            self._capture_dialog = None
+        if result != QDialog.Accepted:
+            return
+        message = dialog.saved_message or "已记录"
+        if self.isVisible():
+            self.statusBar().showMessage(message, 4000)
+        elif hasattr(self, "_tray_icon"):
+            self._tray_icon.showMessage(
+                "时间线", message,
+                QSystemTrayIcon.MessageIcon.Information, 3000)
+        page = getattr(self, "_timeline_page", None)
+        if page is not None:
+            page.reload()
 
     def _float_app_name(self, exe_path: str) -> str:
         app = None
@@ -2221,6 +2322,17 @@ class Mywindow(QMainWindow):
             pass
 
     def _do_graceful_shutdown(self):
+        try:
+            if getattr(self, "_global_hotkey", None) is not None:
+                self._global_hotkey.unregister()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_capture_dialog", None) is not None:
+                self._capture_dialog.close()
+                self._capture_dialog = None
+        except Exception:
+            pass
         try:
             if getattr(self, "float_window", None) is not None:
                 self.float_window.close()

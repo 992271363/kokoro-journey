@@ -79,7 +79,8 @@ def record_process_session(
     executable_name: str,
     start_time: datetime.datetime,
     end_time: datetime.datetime,
-    focus_intervals: list
+    focus_intervals: list,
+    session_uid: str = None,
 ):
     """
     当一个被监视的进程结束时，调用此函数。
@@ -93,16 +94,22 @@ def record_process_session(
     # 1. 获取或创建应用，并确保应用有 summary
     watched_app = add_or_get_watched_app(db, executable_path, executable_name)
 
-    existing = (
-        db.query(ProcessSession)
-        .join(AppUsageSummary)
-        .filter(
-            AppUsageSummary.application_id == watched_app.id,
-            ProcessSession.session_start_time == start_time,
-            ProcessSession.session_end_time == end_time,
+    existing = None
+    if session_uid:
+        existing = db.query(ProcessSession).filter(
+            ProcessSession.session_uid == session_uid
+        ).first()
+    if existing is None:
+        existing = (
+            db.query(ProcessSession)
+            .join(AppUsageSummary)
+            .filter(
+                AppUsageSummary.application_id == watched_app.id,
+                ProcessSession.session_start_time == start_time,
+                ProcessSession.session_end_time == end_time,
+            )
+            .first()
         )
-        .first()
-    )
     if existing is not None:
         print(f"[Tracking Service] 会话已存在，跳过重复写入: {executable_name}")
         return existing
@@ -128,15 +135,18 @@ def record_process_session(
         return
 
     # 3. 创建一条新的"会话"记录 (ProcessSession)
-    new_session = ProcessSession(
-        summary=summary,
-        origin_device_id=get_device_id(),
-        process_name=executable_name,
-        session_start_time=start_time,
-        session_end_time=end_time,
-        total_lifetime_seconds=total_lifetime,
-        total_focus_seconds=total_focus_time
-    )
+    session_kwargs = {
+        "summary": summary,
+        "origin_device_id": get_device_id(),
+        "process_name": executable_name,
+        "session_start_time": start_time,
+        "session_end_time": end_time,
+        "total_lifetime_seconds": total_lifetime,
+        "total_focus_seconds": total_focus_time,
+    }
+    if session_uid:
+        session_kwargs["session_uid"] = session_uid
+    new_session = ProcessSession(**session_kwargs)
     db.add(new_session)
     print(f"[Tracking Service] -> 已创建会话记录: {start_time.strftime('%H:%M:%S')} - {end_time.strftime('%H:%M:%S')}")
 

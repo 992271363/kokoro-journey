@@ -4,6 +4,7 @@ import psutil
 import datetime
 import threading
 import time
+import uuid
 import win32gui
 import win32process
 from PySide6.QtCore import QObject, Signal, QMutex, QMutexLocker
@@ -200,6 +201,7 @@ def restore_crashed_sessions() -> int:
                     start,
                     end,
                     intervals,
+                    session_uid=item.get("session_uid"),
                 )
                 restored += 1
             except Exception as e:
@@ -211,6 +213,7 @@ def restore_crashed_sessions() -> int:
                     end,
                     intervals,
                     str(e),
+                    session_uid=item.get("session_uid"),
                 ):
                     unhandled.append(item)
             finally:
@@ -228,6 +231,7 @@ def restore_crashed_sessions() -> int:
                         end,
                         intervals,
                         str(e),
+                        session_uid=item.get("session_uid"),
                     )
                 if not queued and not _archive_to_dead_letter(item):
                     unhandled.append(item)
@@ -266,12 +270,14 @@ def _enqueue_failed_session(
     end_time: datetime.datetime,
     focus_intervals: list,
     error: str,
+    session_uid: str = None,
 ) -> bool:
     now = _now()
     queue = _load_failed_queue()
     queue.append({
         "executable_path": exe_path,
         "executable_name": exe_name,
+        "session_uid": session_uid,
         "start_time": start_time.isoformat(),
         "end_time": end_time.isoformat(),
         "focus_intervals": _serialize_intervals(focus_intervals),
@@ -346,6 +352,7 @@ def retry_failed_sessions() -> tuple[int, int]:
                 start_time=datetime.datetime.fromisoformat(item["start_time"]),
                 end_time=datetime.datetime.fromisoformat(item["end_time"]),
                 focus_intervals=focus_intervals,
+                session_uid=item.get("session_uid"),
             )
             success_count += 1
             print(f"[Failed Queue] 重试成功: {item['executable_name']}")
@@ -443,10 +450,11 @@ def get_process_list() -> List[ProcessInfo]:
 
 # --- 全局监控 Worker ---
 class ActiveSession:
-    def __init__(self, exe_name, exe_path, start_time):
+    def __init__(self, exe_name, exe_path, start_time, session_uid=None):
         self.exe_name = exe_name
         self.exe_path = exe_path
         self.start_time = start_time
+        self.session_uid = session_uid or uuid.uuid4().hex
         self.focus_seconds = 0.0
         self.focus_intervals = []
         self._current_focus_title = None
@@ -672,6 +680,7 @@ class GlobalMonitorWorker(QObject):
                 {
                     "executable_path": s.exe_path,
                     "executable_name": s.exe_name,
+                    "session_uid": s.session_uid,
                     "start_time": s.start_time.isoformat(),
                     "focus_intervals": _serialize_intervals(s.focus_intervals),
                     "open_focus_title": s._current_focus_title,
@@ -716,7 +725,8 @@ class GlobalMonitorWorker(QObject):
                                    executable_name=session.exe_name,
                                    start_time=session.start_time,
                                    end_time=end_time,
-                                   focus_intervals=session.focus_intervals)
+                                   focus_intervals=session.focus_intervals,
+                                   session_uid=session.session_uid)
             persisted = True
             self.session_finished.emit(session.exe_path, session.exe_name,
                                        int((end_time - session.start_time).total_seconds()))
@@ -782,6 +792,8 @@ class GlobalMonitorWorker(QObject):
                 status_data[path] = {
                     "name": session.exe_name,
                     "pid": 0,
+                    "session_uid": session.session_uid,
+                    "start_time": session.start_time.isoformat(),
                     "focus": int(session.focus_seconds),
                     "runtime_seconds": runtime,
                     "start_str": session.start_time.strftime("%H:%M:%S"),

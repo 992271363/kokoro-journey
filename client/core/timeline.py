@@ -44,6 +44,13 @@ def _clean(value: Optional[str]) -> Optional[str]:
     return value or None
 
 
+def _normalize_mood_score(value) -> Optional[float]:
+    if value is None:
+        return None
+    score = round(float(value) * 2) / 2.0
+    return max(1.0, min(10.0, score))
+
+
 def _timeline_dict(row: Timeline) -> dict:
     return {
         "id": row.id,
@@ -62,12 +69,15 @@ def _marker_dict(row: TimelineMarker) -> dict:
         "uid": row.uid,
         "timeline_id": row.timeline_id,
         "session_id": row.session_id,
+        "source_session_uid": row.source_session_uid,
         "occurred_at": row.occurred_at,
         "title": row.title,
         "content": row.content,
         "color": row.color,
         "mood_type": row.mood_type,
         "mood_level": row.mood_level,
+        "mood_score": (row.mood_score if row.mood_score is not None
+                       else (float(row.mood_level) if row.mood_level is not None else None)),
         "mood_custom": row.mood_custom,
         "screenshot_path": row.screenshot_path,
         "source": row.source,
@@ -81,6 +91,7 @@ def _interval_dict(row: TimelineInterval) -> dict:
         "timeline_id": row.timeline_id,
         "parent_id": row.parent_id,
         "session_id": row.session_id,
+        "source_session_uid": row.source_session_uid,
         "title": row.title,
         "description": row.description,
         "start_at": row.start_at,
@@ -263,35 +274,33 @@ def timeline_session_ids(timeline_id: int) -> list:
 
 
 def reconcile_timeline_sessions(timeline_id: int) -> int:
-    """把节点/区间覆盖到的已保存会话补进 timeline_sessions，并回填空 session_id。"""
+    """按 source_session_uid 精确回填节点/区间的 session_id。"""
     db = SessionLocal()
     try:
         _get_timeline(db, timeline_id)
-        markers = db.query(TimelineMarker).filter_by(
-            timeline_id=timeline_id, deleted_at=None).all()
-        intervals = db.query(TimelineInterval).filter_by(
-            timeline_id=timeline_id, deleted_at=None).all()
-        spans = []
-        for marker in markers:
-            spans.append((marker.occurred_at, marker.occurred_at, marker))
-        for interval in intervals:
-            spans.append((interval.start_at, interval.end_at or _now(), interval))
+        owners = list(db.query(TimelineMarker).filter_by(
+            timeline_id=timeline_id, deleted_at=None).all())
+        owners += list(db.query(TimelineInterval).filter_by(
+            timeline_id=timeline_id, deleted_at=None).all())
 
         linked = 0
-        for start, end, owner in spans:
-            sessions = db.query(ProcessSession).filter(
-                ProcessSession.session_start_time <= end,
-                (ProcessSession.session_end_time >= start)
-                | (ProcessSession.session_end_time.is_(None)),
-            ).all()
-            for session in sessions:
-                exists = db.query(TimelineSession.id).filter_by(
-                    timeline_id=timeline_id, session_id=session.id).first()
-                if exists is None:
-                    db.add(TimelineSession(timeline_id=timeline_id, session_id=session.id))
-                    linked += 1
-                if getattr(owner, "session_id", None) is None:
-                    owner.session_id = session.id
+        for owner in owners:
+            session = None
+            if owner.source_session_uid:
+                session = db.query(ProcessSession).filter(
+                    ProcessSession.session_uid == owner.source_session_uid
+                ).first()
+            if session is None and owner.session_id:
+                session = db.query(ProcessSession).filter(
+                    ProcessSession.id == owner.session_id).first()
+            if session is None:
+                continue
+            owner.session_id = session.id
+            exists = db.query(TimelineSession.id).filter_by(
+                timeline_id=timeline_id, session_id=session.id).first()
+            if exists is None:
+                db.add(TimelineSession(timeline_id=timeline_id, session_id=session.id))
+                linked += 1
         db.commit()
         return linked
     finally:
@@ -314,7 +323,8 @@ def start_interval(timeline_id: int, title: Optional[str] = None,
                    description: Optional[str] = None, color: Optional[str] = None,
                    at: Optional[datetime.datetime] = None,
                    session_id: Optional[int] = None,
-                   parent_id: Optional[int] = None) -> dict:
+                   parent_id: Optional[int] = None,
+                   source_session_uid: Optional[str] = None) -> dict:
     db = SessionLocal()
     try:
         _get_timeline(db, timeline_id)
@@ -340,6 +350,7 @@ def start_interval(timeline_id: int, title: Optional[str] = None,
             timeline_id=timeline_id,
             parent_id=parent_id,
             session_id=session_id if _session_exists(db, session_id) else None,
+            source_session_uid=_clean(source_session_uid),
             title=_clean(title),
             description=_clean(description),
             start_at=start,
@@ -460,9 +471,11 @@ def add_marker(timeline_id: int, at: Optional[datetime.datetime] = None,
                title: Optional[str] = None, content: Optional[str] = None,
                color: Optional[str] = None,
                session_id: Optional[int] = None,
+               source_session_uid: Optional[str] = None,
                screenshot_path: Optional[str] = None,
                mood_type: Optional[str] = None,
                mood_level: Optional[int] = None,
+               mood_score: Optional[float] = None,
                mood_custom: Optional[str] = None) -> dict:
     db = SessionLocal()
     try:
@@ -472,6 +485,7 @@ def add_marker(timeline_id: int, at: Optional[datetime.datetime] = None,
         row = TimelineMarker(
             timeline_id=timeline_id,
             session_id=session_id if _session_exists(db, session_id) else None,
+            source_session_uid=_clean(source_session_uid),
             occurred_at=at or _now(),
             title=_clean(title),
             content=_clean(content),
@@ -479,6 +493,7 @@ def add_marker(timeline_id: int, at: Optional[datetime.datetime] = None,
             screenshot_path=_clean(screenshot_path),
             mood_type=_clean(mood_type),
             mood_level=mood_level,
+            mood_score=_normalize_mood_score(mood_score),
             mood_custom=_clean(mood_custom),
         )
         db.add(row)
@@ -498,6 +513,7 @@ def update_marker(marker_id: int, at: Optional[datetime.datetime] = None,
                   screenshot_path: Optional[str] = None,
                   mood_type: Optional[str] = None,
                   mood_level: Optional[int] = None,
+                  mood_score: Optional[float] = None,
                   mood_custom: Optional[str] = None) -> dict:
     db = SessionLocal()
     try:
@@ -517,8 +533,13 @@ def update_marker(marker_id: int, at: Optional[datetime.datetime] = None,
             row.screenshot_path = _clean(screenshot_path)
         if mood_type is not None:
             row.mood_type = _clean(mood_type)
+            if not row.mood_type:
+                row.mood_score = None
+                row.mood_custom = None
         if mood_level is not None:
             row.mood_level = max(1, min(5, int(mood_level)))
+        if mood_score is not None:
+            row.mood_score = _normalize_mood_score(mood_score)
         if mood_custom is not None:
             row.mood_custom = _clean(mood_custom)
         row.updated_at = _now()

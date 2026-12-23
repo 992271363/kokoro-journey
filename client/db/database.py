@@ -136,6 +136,13 @@ def create_db_and_tables():
         )
         _add_column(conn, "process_sessions", "origin_device_id",
                     "origin_device_id VARCHAR")
+        _add_column(conn, "timeline_markers", "source_session_uid",
+                    "source_session_uid VARCHAR")
+        _add_column(conn, "timeline_intervals", "source_session_uid",
+                    "source_session_uid VARCHAR")
+        _add_column(conn, "timeline_markers", "mood_score", "mood_score FLOAT",
+                    "UPDATE timeline_markers SET mood_score = mood_level "
+                    "WHERE mood_score IS NULL AND mood_level IS NOT NULL")
 
         try:
             conn.execute(text(
@@ -145,6 +152,14 @@ def create_db_and_tables():
             conn.execute(text(
                 "CREATE INDEX IF NOT EXISTS ix_process_sessions_origin_device_id "
                 "ON process_sessions (origin_device_id)"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_timeline_markers_source_session_uid "
+                "ON timeline_markers (source_session_uid)"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_timeline_intervals_source_session_uid "
+                "ON timeline_intervals (source_session_uid)"
             ))
             conn.commit()
         except Exception as e:

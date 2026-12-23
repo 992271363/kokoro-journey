@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import timeline as tl
+from ui.mood_picker import ClearScoreButton, MoodPicker, StarRating, mood_label
 from util.format import format_seconds_to_text
 
 
@@ -57,7 +58,7 @@ class MarkerDialog(QDialog):
         self._timeline_id = timeline_id
         self._marker = marker
         self.setWindowTitle("编辑节点" if marker else "添加节点")
-        self.resize(430, 360)
+        self.resize(430, 560)
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -92,11 +93,50 @@ class MarkerDialog(QDialog):
         form.addRow(self.check_session)
 
         layout.addLayout(form)
+
+        mood_title = QLabel("心情")
+        mood_title.setStyleSheet("font-weight: 600;")
+        layout.addWidget(mood_title)
+        self.mood_picker = MoodPicker()
+        layout.addWidget(self.mood_picker)
+        score_row = QHBoxLayout()
+        self.stars = StarRating()
+        self.stars.setEnabled(False)
+        self.label_mood_score = QLabel("-- / 10")
+        self.label_mood_score.setProperty("role", "muted")
+        score_row.addWidget(self.stars, 1)
+        score_row.addWidget(self.label_mood_score)
+        self.btn_clear_score = ClearScoreButton()
+        self.btn_clear_score.clicked.connect(lambda: self.stars.set_value(0.0))
+        score_row.addWidget(self.btn_clear_score)
+        layout.addLayout(score_row)
+        self.mood_picker.mood_changed.connect(self._on_mood_changed)
+        self.stars.value_changed.connect(self._on_mood_score_changed)
+
+        if marker and marker.get("mood_type"):
+            self.mood_picker.set_selected(marker["mood_type"])
+            self.stars.setEnabled(True)
+            self.stars.set_value(marker.get("mood_score") or 5.0)
+        self._on_mood_score_changed(self.stars.value())
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _on_mood_changed(self, key: str):
+        enabled = bool(key)
+        self.stars.setEnabled(enabled)
+        if enabled and self.stars.value() <= 0:
+            self.stars.set_value(5.0)
+        elif not enabled:
+            self.stars.set_value(0.0)
+        self._on_mood_score_changed(self.stars.value())
+
+    def _on_mood_score_changed(self, value: float):
+        self.label_mood_score.setText(
+            f"{value:.1f} / 10" if value > 0 else "-- / 10")
 
     def _save(self):
         at = self.edit_time.dateTime().toPython()
@@ -105,6 +145,9 @@ class MarkerDialog(QDialog):
             session_id = (self._marker or {}).get("session_id") or self._latest_session
         elif self._marker is not None:
             session_id = 0
+        mood_type = self.mood_picker.selected_mood()
+        mood_score = (self.stars.value()
+                      if mood_type and self.stars.value() > 0 else None)
         try:
             if self._marker:
                 tl.update_marker(
@@ -113,6 +156,8 @@ class MarkerDialog(QDialog):
                     title=self.edit_title.text(),
                     content=self.edit_content.toPlainText(),
                     session_id=session_id,
+                    mood_type=mood_type,
+                    mood_score=mood_score,
                 )
             else:
                 tl.add_marker(
@@ -121,6 +166,8 @@ class MarkerDialog(QDialog):
                     title=self.edit_title.text(),
                     content=self.edit_content.toPlainText(),
                     session_id=session_id,
+                    mood_type=mood_type or None,
+                    mood_score=mood_score,
                 )
             self.accept()
         except Exception as e:
@@ -402,8 +449,16 @@ class TimelinePage(QWidget):
                 pass
         if data.get("content") or data.get("description"):
             lines.append(data.get("content") or data.get("description"))
+        if data.get("mood_type"):
+            score = data.get("mood_score")
+            mood_text = mood_label(data["mood_type"])
+            if score is not None:
+                mood_text += f" {float(score):.1f}/10"
+            lines.append(f"心情：{mood_text}")
         if data.get("session_id"):
             lines.append(f"关联会话：#{data['session_id']}")
+        elif data.get("source_session_uid"):
+            lines.append("关联会话：等待该会话保存后回填")
         self.detail.setText("\n".join(lines))
 
     def _new_timeline(self):

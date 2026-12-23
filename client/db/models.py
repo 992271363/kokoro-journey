@@ -5,6 +5,7 @@ from sqlalchemy import (
     Column,
     Integer,
     BigInteger,
+    Float,
     String,
     Text,
     Date,
@@ -483,6 +484,7 @@ class TimelineInterval(Base):
         nullable=True,
         index=True,
     )
+    source_session_uid = Column(String, nullable=True, index=True)
 
     title = Column(String, nullable=True)
     description = Column(Text, nullable=True)
@@ -523,6 +525,7 @@ class TimelineMarker(Base):
         nullable=True,
         index=True,
     )
+    source_session_uid = Column(String, nullable=True, index=True)
 
     occurred_at = Column(DateTime, nullable=False, index=True)
     title = Column(String, nullable=True)
@@ -531,6 +534,7 @@ class TimelineMarker(Base):
 
     mood_type = Column(String, nullable=True)
     mood_level = Column(Integer, nullable=True)
+    mood_score = Column(Float, nullable=True)
     mood_custom = Column(String, nullable=True)
 
     screenshot_path = Column(String, nullable=True)

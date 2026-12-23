@@ -31,6 +31,7 @@ from util.icon import get_exe_icon
 from util.path import normalize_exe_path
 from util.winevent import (EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
                            WinEventWatcher, is_foreign_fullscreen_topmost)
+from ui.icons import line_icon
 from ui.theme import is_dark_theme, resolve_ui_style
 from ui.tokens import palette_for
 
@@ -51,12 +52,18 @@ _TEXT_RIGHT_PAD = _RECT_CORNER + 4.0   # 圆角半径 + 4px 余量
 _ACTION_ITEMS = (
     ("pause", "暂停"),
     ("sync", "同步"),
+    ("record", "记录"),
     ("stats", "统计"),
-    ("settings", "设置"),
 )
-_ACTION_DIAMETER = 26.0
-_ACTION_GAP = 8.0
+_ACTION_DIAMETER = 30.0
+_ACTION_GAP = 6.0
 _ACTION_TOP_GAP = 6.0
+_ACTION_ICONS = {
+    "pause": "pause",
+    "sync": "refresh",
+    "record": "plus",
+    "stats": "chart",
+}
 _HOVER_ACTION_DELAY_MS = 500
 
 
@@ -443,6 +450,11 @@ class FloatWindow(QWidget):
         _, _, _, _, _, _, main_w, main_h = self._metrics()
         return QRectF((main_w - row_w) / 2.0, main_h + top_gap, row_w, diameter)
 
+    def _action_icon_name(self, key: str) -> str:
+        if key == "pause" and self._paused:
+            return "play"
+        return _ACTION_ICONS.get(key, "")
+
     def _compute_action_rects(self):
         diameter, gap, _, _ = self._action_metrics()
         row = self._action_row_rect()
@@ -493,6 +505,10 @@ class FloatWindow(QWidget):
         self._actions_origin_pos = None
         self._clamp_to_screen()
         self.update()
+
+    def dismiss_actions(self):
+        self._menu_timer.stop()
+        self._hide_hover_actions()
 
     def _ensure_actions_on_screen(self):
         if not self._actions_visible:
@@ -844,30 +860,37 @@ class FloatWindow(QWidget):
         if not self._action_button_rects:
             self._action_button_rects = self._compute_action_rects()
         s = self._scale
-        font = QFont(self.font())
-        font.setPointSizeF(max(6.5, 8.0 * s))
-        font.setBold(True)
-        fm = QFontMetrics(font)
-        for key, label, rect in self._action_button_rects:
+        for key, _label, rect in self._action_button_rects:
             hovered = key == self._hovered_action
             if hovered:
                 accent = self._accent_color()
                 fill = QColor(accent)
                 fill.setAlpha(55)
-                pen = QPen(accent, max(1.0, 1.2 * s))
-                text_color = colors["text"]
+                pen = QPen(accent, max(1.0, 1.4 * s))
+                icon_color = colors["text"]
             else:
                 fill = QColor(colors["bg"])
                 fill.setAlpha(255)
-                pen = QPen(colors["border"], 1.0)
-                text_color = colors["muted"]
+                pen = QPen(colors["border"], max(1.0, 1.1 * s))
+                icon_color = colors["muted"]
             p.setBrush(fill)
             p.setPen(pen)
             p.drawEllipse(rect.adjusted(0.5, 0.5, -0.5, -0.5))
-            p.setFont(font)
-            p.setPen(text_color)
-            shown = fm.elidedText(label, Qt.ElideRight, int(rect.width() - 6 * s))
-            p.drawText(rect, Qt.AlignCenter, shown)
+
+            icon_name = self._action_icon_name(key)
+            if not icon_name:
+                continue
+            icon_px = max(10, int(round(rect.width() * 0.52)))
+            pm = line_icon(icon_name, icon_color.name(), icon_px).pixmap(icon_px, icon_px)
+            if pm.isNull():
+                continue
+            target = QRectF(
+                rect.center().x() - icon_px / 2.0,
+                rect.center().y() - icon_px / 2.0,
+                icon_px,
+                icon_px,
+            )
+            p.drawPixmap(target, pm, QRectF(pm.rect()))
 
     def _paint_collapsed(self, p: QPainter):
         """收起态：贴边薄梯形 + 指向屏幕内侧（与吸附相反）的箭头。"""

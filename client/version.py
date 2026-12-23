@@ -3,4 +3,4 @@
 try:
     from _build_info import BUILD_VERSION as VERSION
 except Exception:
-    VERSION = "v2026.12.7-1.7.0"
+    VERSION = "v2026.12.23-1.8.0"
