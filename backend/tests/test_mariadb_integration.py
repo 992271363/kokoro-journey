@@ -233,7 +233,7 @@ check("并发不同会话 summary 总计准确",
       and diff["focus"] == workers * 10
       and diff["lifetime"] == workers * 60)
 
-# ---- 并发 daily upsert：唯一约束不触发 500 ----
+# ---- daily 兼容接口：只返回 201，不覆盖会话重算结果 ----
 daily_uid = diff_uid
 daily_payload = {
     "uid": daily_uid,
@@ -252,7 +252,7 @@ def _post_daily(_):
 
 with ThreadPoolExecutor(max_workers=workers) as pool:
     daily_results = list(pool.map(_post_daily, range(workers)))
-check("并发 daily upsert 全部返回 201",
+check("并发 daily 兼容调用全部返回 201",
       all(r.status_code == 201 for r in daily_results))
 
 db = database.SessionLocal()
@@ -262,12 +262,12 @@ try:
         application_id=app.id, date=datetime(2026, 3, 1).date()).all()
 finally:
     db.close()
-check("并发 daily upsert 只保留 1 行且值正确",
+check("daily 不覆盖会话重算结果",
       len(daily) == 1
-      and daily[0].lifetime_seconds == 3600
-      and daily[0].focus_seconds == 1800)
+      and daily[0].lifetime_seconds == workers * 60
+      and daily[0].focus_seconds == workers * 10)
 
-# ---- 同一批次内重复 daily：仍然只保留 1 行 ----
+# ---- 同一批次内重复 daily：兼容接口不创建新行 ----
 batch_date = "2026-03-02"
 r = client.post("/sync/daily/", json=[
     {"uid": daily_uid, "date": batch_date,
@@ -284,10 +284,7 @@ try:
         application_id=app.id, date=datetime(2026, 3, 2).date()).all()
 finally:
     db.close()
-check("同一批次重复 daily 只保留 1 行且以最后一条为准",
-      len(batch_rows) == 1
-      and batch_rows[0].lifetime_seconds == 200
-      and batch_rows[0].focus_seconds == 100)
+check("daily 不创建无会话对应的新行", len(batch_rows) == 0)
 
 models.Base.metadata.drop_all(bind=database.engine)
 
