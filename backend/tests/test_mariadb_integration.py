@@ -84,7 +84,7 @@ def session_payload(uid, path, start, focus=30, lifetime=60):
         "activities": [{
             "windowTitle": "window",
             "focusStartTime": start.isoformat(),
-            "focusEndTime": end.isoformat(),
+            "focusEndTime": (start + timedelta(seconds=focus)).isoformat(),
             "focusDurationSeconds": focus,
         }],
     }
