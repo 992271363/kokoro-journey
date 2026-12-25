@@ -57,7 +57,7 @@ def _iso_week_key(date_obj) -> Tuple[str, str]:
 def _month_key(date_obj) -> Tuple[str, str]:
     """根据 date 对象返回 (key, label)。"""
     key = date_obj.strftime("%Y-%m")
-    label = date_obj.strftime("%Y年%m月")
+    label = f"{date_obj.year}年{date_obj.month:02d}月"
     return key, label
 
 
