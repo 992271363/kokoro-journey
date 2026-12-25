@@ -4,16 +4,12 @@ from __future__ import annotations
 import datetime
 from typing import Iterable, Optional
 
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from . import models
 
-Day = datetime.date
-Interval = tuple[datetime.datetime, datetime.datetime]
 
-
-def union_seconds(intervals: Iterable[Interval]) -> int:
+def union_seconds(intervals: Iterable[tuple]) -> int:
     ordered = sorted(
         (s, e) for s, e in intervals
         if s is not None and e is not None and e > s
@@ -49,6 +45,12 @@ def _add_interval(buckets: dict, app_id: int,
 
 
 def rebuild_app_activity(db: Session, app_ids: Optional[Iterable[int]] = None) -> dict:
+    """重算每日统计与总账。
+
+    所有读取必须用 FOR UPDATE（当前读）：调用方已持有用户级同步锁，
+    MariaDB REPEATABLE READ 下普通 SELECT 会沿用旧快照，看不到锁等待期间
+    其它事务刚提交的会话，导致最后一次重算覆盖丢失更新。
+    """
     scoped = app_ids is not None
     ids = sorted(set(int(i) for i in app_ids)) if scoped else None
     if scoped and not ids:
@@ -57,6 +59,9 @@ def rebuild_app_activity(db: Session, app_ids: Optional[Iterable[int]] = None) -
     lifetime: dict = {}
     focus: dict = {}
     focus_extra: dict = {}
+    session_first: dict = {}
+    session_last_start: dict = {}
+    session_last_end: dict = {}
 
     session_q = db.query(
         models.ServerAppUsageSummary.application_id,
@@ -84,14 +89,21 @@ def rebuild_app_activity(db: Session, app_ids: Optional[Iterable[int]] = None) -
         session_q = session_q.filter(models.ServerAppUsageSummary.application_id.in_(ids))
         focus_q = focus_q.filter(models.ServerAppUsageSummary.application_id.in_(ids))
 
-    for app_id, start, end, secs in session_q.all():
+    for app_id, start, end, secs in session_q.with_for_update().all():
         if start is None:
             continue
         if end is None:
             end = start + datetime.timedelta(seconds=secs or 0)
         _add_interval(lifetime, app_id, start, end)
+        if app_id not in session_first or start < session_first[app_id]:
+            session_first[app_id] = start
+        if app_id not in session_last_start or start > session_last_start[app_id]:
+            session_last_start[app_id] = start
+        end_value = end or start
+        if app_id not in session_last_end or end_value > session_last_end[app_id]:
+            session_last_end[app_id] = end_value
 
-    for app_id, sess_start, fstart, fend, secs in focus_q.all():
+    for app_id, sess_start, fstart, fend, secs in focus_q.with_for_update().all():
         if fstart is not None and fend is not None:
             _add_interval(focus, app_id, fstart, fend)
         elif secs and sess_start is not None:
@@ -102,7 +114,7 @@ def rebuild_app_activity(db: Session, app_ids: Optional[Iterable[int]] = None) -
     existing_q = db.query(models.ServerAppDailyUsage)
     if ids is not None:
         existing_q = existing_q.filter(models.ServerAppDailyUsage.application_id.in_(ids))
-    existing = existing_q.all()
+    existing = existing_q.with_for_update().all()
     to_delete = [r for r in existing
                  if (r.application_id, r.date) in covered]
     for row in to_delete:
@@ -129,32 +141,28 @@ def rebuild_app_activity(db: Session, app_ids: Optional[Iterable[int]] = None) -
         written += 1
     db.flush()
 
+    daily_q = db.query(
+        models.ServerAppDailyUsage.application_id,
+        models.ServerAppDailyUsage.lifetime_seconds,
+        models.ServerAppDailyUsage.focus_seconds,
+    )
+    if ids is not None:
+        daily_q = daily_q.filter(models.ServerAppDailyUsage.application_id.in_(ids))
+    totals: dict = {}
+    for app_id, life, foc in daily_q.with_for_update().all():
+        cur_life, cur_foc = totals.get(app_id, (0, 0))
+        totals[app_id] = (cur_life + int(life or 0), cur_foc + int(foc or 0))
+
     summary_q = db.query(models.ServerAppUsageSummary)
     if ids is not None:
         summary_q = summary_q.filter(models.ServerAppUsageSummary.application_id.in_(ids))
-    totals_q = db.query(
-        models.ServerAppDailyUsage.application_id,
-        func.coalesce(func.sum(models.ServerAppDailyUsage.lifetime_seconds), 0),
-        func.coalesce(func.sum(models.ServerAppDailyUsage.focus_seconds), 0),
-    ).group_by(models.ServerAppDailyUsage.application_id)
-    if ids is not None:
-        totals_q = totals_q.filter(models.ServerAppDailyUsage.application_id.in_(ids))
-    totals = {
-        app_id: (int(lifetime or 0), int(focus or 0))
-        for app_id, lifetime, focus in totals_q.all()
-    }
-
-    for summary in summary_q.all():
+    for summary in summary_q.with_for_update().all():
         lifetime_total, focus_total = totals.get(summary.application_id, (0, 0))
         summary.total_lifetime_seconds = lifetime_total
         summary.total_focus_time_seconds = min(focus_total, lifetime_total)
-        first, last_start, last_end = db.query(
-            func.min(models.ServerProcessSession.session_start_time),
-            func.max(models.ServerProcessSession.session_start_time),
-            func.max(models.ServerProcessSession.session_end_time),
-        ).filter(
-            models.ServerProcessSession.summary_id == summary.id
-        ).one()
+        first = session_first.get(summary.application_id)
+        last_start = session_last_start.get(summary.application_id)
+        last_end = session_last_end.get(summary.application_id)
         if first is not None:
             summary.first_seen_at = first
             summary.last_seen_start_at = last_start
