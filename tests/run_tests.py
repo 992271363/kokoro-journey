@@ -17,6 +17,14 @@ import os
 import subprocess
 import sys
 
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
 _CLIENT = os.path.join(_ROOT, "client")
@@ -113,6 +121,7 @@ def main():
         print(f"RUN  {name}", flush=True)
         env = dict(os.environ)
         env["QT_QPA_PLATFORM"] = "offscreen"
+        env["PYTHONIOENCODING"] = "utf-8"
         cmd = [sys.executable, test]
         if _COVERAGE:
             cmd = [sys.executable, "-m", "coverage", "run", "--branch",

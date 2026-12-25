@@ -29,6 +29,8 @@ jobs:
 
       - name: Run client tests
         env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
           QT_QPA_PLATFORM: offscreen
           KOKORO_TEST_TIMEOUT: "300"
           KOKORO_COVERAGE: "1"
