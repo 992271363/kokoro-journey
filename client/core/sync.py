@@ -104,7 +104,8 @@ def sync_sessions_batched(data_list, sessions_list, token,
                           batch_size: int = 200,
                           max_bytes: int = 4 * 1024 * 1024,
                           progress_cb=None,
-                          on_auth_expired=None):
+                          on_auth_expired=None,
+                          token_manager=None):
     """按“条数 / 字节上限”分批上传会话，每批成功即标记为已同步。
 
     - 任一批失败则停止，返回 (False, 已成功条数)，未成功的留待下一轮重试；
@@ -131,6 +132,8 @@ def sync_sessions_batched(data_list, sessions_list, token,
         send_kwargs = {"device_id": get_device_id()}
         if on_auth_expired is not None:
             send_kwargs["on_auth_expired"] = on_auth_expired
+        if token_manager is not None:
+            send_kwargs["token_manager"] = token_manager
         if not send_data_to_api(chunk, "/sync/sessions/", token, **send_kwargs):
             print(f"[Sync Util] 分批上传在第 {uploaded} 条后失败，剩余将在下一轮重试。")
             return False, uploaded
@@ -191,7 +194,8 @@ def mark_daily_as_synced(daily_list: List[AppDailyUsage]):
 
 def pull_sessions_from_server(token: str, username: str,
                               on_auth_expired=None,
-                              progress_cb=None):
+                              progress_cb=None,
+                              token_manager=None):
     cursor = sync_state.get_activity_cursor(username)
     pulled = 0
     reset_checked = False
@@ -203,6 +207,7 @@ def pull_sessions_from_server(token: str, username: str,
             params={"afterId": cursor, "limit": 200},
             device_id=get_device_id(),
             on_auth_expired=on_auth_expired,
+            token_manager=token_manager,
         )
         if not ok:
             if status_code == 404:
@@ -266,10 +271,11 @@ class ApiSyncWorker(QObject):
     auth_expired = Signal()
 
     def __init__(self, token_provider, interval_seconds: int = 60,
-                 username_provider=None):
+                 username_provider=None, token_manager=None):
         super().__init__()
         self._token_provider = token_provider
         self._username_provider = username_provider
+        self._token_manager = token_manager
         self.interval = interval_seconds * 1000
         self._timer = None
         self._running = False
@@ -366,6 +372,7 @@ class ApiSyncWorker(QObject):
                 upload_ok, uploaded = sync_sessions_batched(
                     data_to_send, sessions_to_mark, token, progress_cb=_progress,
                     on_auth_expired=_on_auth_expired,
+                    token_manager=self._token_manager,
                 )
                 if upload_ok:
                     self.status_updated.emit(f"后台成功上传 {uploaded} 个会话。")
@@ -388,6 +395,7 @@ class ApiSyncWorker(QObject):
                 username or "default",
                 on_auth_expired=_on_auth_expired,
                 progress_cb=_pull_progress,
+                token_manager=self._token_manager,
             )
             if pull_status == "ok":
                 message = f"后台同步完成，拉取 {pulled} 条服务端会话。"

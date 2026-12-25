@@ -33,7 +33,8 @@ try:
     sync.get_and_prepare_sync_data = lambda: ([{"x": 1}], [object()])
     sync.get_and_prepare_daily_data = lambda: (daily_calls.append(1) or ([], []))
     sync.sync_sessions_batched = (
-        lambda data, sessions, token, progress_cb=None, on_auth_expired=None:
+        lambda data, sessions, token, progress_cb=None, on_auth_expired=None,
+        token_manager=None:
         (on_auth_expired(), (False, 0))[1]
     )
     worker = ApiSyncWorker(lambda: "tok")
@@ -53,7 +54,7 @@ try:
     sync.get_and_prepare_sync_data = lambda: ([], [])
     sync.get_data_from_api = (
         lambda endpoint, token, params=None, timeout=30,
-        on_auth_expired=None, device_id=None:
+        on_auth_expired=None, device_id=None, token_manager=None:
         (on_auth_expired(), (False, None, 401))[1]
     )
     worker = ApiSyncWorker(lambda: "tok")

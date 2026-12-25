@@ -210,7 +210,7 @@ calls = []
 
 
 def fake_get(endpoint, token, params=None, timeout=30,
-             on_auth_expired=None, device_id=None):
+             on_auth_expired=None, device_id=None, token_manager=None):
     calls.append(dict(params or {}))
     after = int((params or {}).get("afterId") or 0)
     if after == 0:

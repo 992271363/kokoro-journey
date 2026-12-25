@@ -160,8 +160,29 @@ def sync_status(local_changed: bool, cloud_newer: bool, has_last_synced: bool) -
 
 # ---------------- HTTP ----------------
 
+TOKEN_REFRESHER = None
+TOKEN_PROVIDER = None
+
+
 def _headers(token: str) -> dict:
     return {"Authorization": f"Bearer {token}", "X-Device-Id": get_device_id()}
+
+
+def _auth_headers(token: str) -> dict:
+    if TOKEN_PROVIDER is not None:
+        fresh = TOKEN_PROVIDER()
+        if fresh:
+            token = fresh
+    return _headers(token)
+
+
+def _retry_after_401(response, token: str, make_request):
+    if response.status_code != 401 or TOKEN_REFRESHER is None:
+        return response, token
+    fresh = TOKEN_REFRESHER(token, force=True)
+    if not fresh:
+        return response, token
+    return make_request(fresh), fresh
 
 
 def _detail(r: requests.Response) -> str:
@@ -213,11 +234,29 @@ def _send(make_request):
     raise last
 
 
+def _request(method: str, token: str, path: str, timeout: int = TIMEOUT,
+             **kwargs) -> Tuple[requests.Response, str]:
+    url = f"{API_URL}/{path.lstrip('/')}"
+    tok = token
+    headers = _auth_headers(tok)
+
+    def _do(t):
+        return getattr(get_session(), method)(
+            url, headers=_headers(t), timeout=timeout, **kwargs)
+
+    r = _send(lambda: _do(tok))
+    if r.status_code == 401 and TOKEN_REFRESHER is not None:
+        fresh = TOKEN_REFRESHER(token, force=True)
+        if fresh:
+            tok = fresh
+            r = _send(lambda: _do(tok))
+    return r, tok
+
+
 def _post_json(token: str, path: str, payload: Optional[dict] = None,
                timeout: int = TIMEOUT) -> Tuple[bool, object]:
     try:
-        r = _send(lambda: get_session().post(f"{API_URL}/{path.lstrip('/')}", json=payload,
-                                             headers=_headers(token), timeout=timeout))
+        r, _ = _request("post", token, path, timeout, json=payload)
     except requests.exceptions.RequestException as e:
         return False, _friendly_error(e)
     if r.status_code == 409:
@@ -230,8 +269,7 @@ def _post_json(token: str, path: str, payload: Optional[dict] = None,
 def _patch_json(token: str, path: str, payload: Optional[dict] = None,
                 timeout: int = TIMEOUT) -> Tuple[bool, object]:
     try:
-        r = _send(lambda: get_session().patch(f"{API_URL}/{path.lstrip('/')}", json=payload,
-                                              headers=_headers(token), timeout=timeout))
+        r, _ = _request("patch", token, path, timeout, json=payload)
     except requests.exceptions.RequestException as e:
         return False, _friendly_error(e)
     if r.status_code == 409:
@@ -244,8 +282,7 @@ def _patch_json(token: str, path: str, payload: Optional[dict] = None,
 def _put_json(token: str, path: str, payload: Optional[dict] = None,
               timeout: int = TIMEOUT) -> Tuple[bool, object]:
     try:
-        r = _send(lambda: get_session().put(f"{API_URL}/{path.lstrip('/')}", json=payload,
-                                            headers=_headers(token), timeout=timeout))
+        r, _ = _request("put", token, path, timeout, json=payload)
     except requests.exceptions.RequestException as e:
         return False, _friendly_error(e)
     if r.status_code == 409:
@@ -258,8 +295,7 @@ def _put_json(token: str, path: str, payload: Optional[dict] = None,
 def _get_json(token: str, path: str, params: Optional[dict] = None,
               timeout: int = TIMEOUT) -> Tuple[bool, object]:
     try:
-        r = _send(lambda: get_session().get(f"{API_URL}/{path.lstrip('/')}", params=params,
-                                            headers=_headers(token), timeout=timeout))
+        r, _ = _request("get", token, path, timeout, params=params)
     except requests.exceptions.RequestException as e:
         return False, _friendly_error(e)
     if r.status_code == 409:
@@ -271,8 +307,7 @@ def _get_json(token: str, path: str, params: Optional[dict] = None,
 
 def _delete(token: str, path: str) -> Tuple[bool, object]:
     try:
-        r = _send(lambda: get_session().delete(f"{API_URL}/{path.lstrip('/')}",
-                                               headers=_headers(token), timeout=TIMEOUT))
+        r, _ = _request("delete", token, path, TIMEOUT)
     except requests.exceptions.RequestException as e:
         return False, _friendly_error(e)
     if r.status_code == 409:
@@ -435,7 +470,7 @@ def upload_game(token: str, local_dir: str, name: str, identifier: Optional[str]
                     return get_session().post(f"{base}/files",
                                               data={"path": m["path"], "sha256": m["sha256"]},
                                               files={"file": (os.path.basename(m["path"]), fh)},
-                                              headers=_headers(token), timeout=UPLOAD_TIMEOUT)
+                                               headers=_auth_headers(token), timeout=UPLOAD_TIMEOUT)
             return _send(_do)
 
         def _post_batch(batch):
@@ -448,8 +483,8 @@ def upload_game(token: str, local_dir: str, name: str, identifier: Optional[str]
                     files = [("files", (os.path.basename(m["path"]), fh)) for m, fh in handles]
                     return get_session().post(f"{base}/files-batch",
                                               data={"items": json.dumps(items, ensure_ascii=False)},
-                                              files=files, headers=_headers(token),
-                                              timeout=UPLOAD_TIMEOUT)
+                                               files=files, headers=_auth_headers(token),
+                                               timeout=UPLOAD_TIMEOUT)
                 finally:
                     for _m, fh in handles:
                         fh.close()
@@ -600,7 +635,7 @@ def prepare_download(token: str, server_id: int, version_id: int, target_dir: st
         rel = f["path"]
         def _do():
             return get_session().get(f"{base}/files/download", params={"path": rel},
-                                     headers=_headers(token), stream=True, timeout=UPLOAD_TIMEOUT)
+                                      headers=_auth_headers(token), stream=True, timeout=UPLOAD_TIMEOUT)
         try:
             r = _send(_do)
         except requests.exceptions.RequestException as e:

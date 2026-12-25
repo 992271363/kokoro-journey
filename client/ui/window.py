@@ -283,6 +283,17 @@ class Mywindow(QMainWindow):
         # ---- 状态 ----
         self.token = None
         self.username = None
+        from core.token_manager import TokenManager
+        from core import save_sync as _save_sync
+        self._token_manager = TokenManager(
+            on_auth_expired=self._on_sync_auth_expired,
+            remember_provider=lambda: bool(
+                self._settings.get("rememberPassword", False)
+                or self._settings.get("autoLogin", False)),
+            on_tokens_updated=lambda access: setattr(self, "token", access),
+        )
+        _save_sync.TOKEN_REFRESHER = self._token_manager.handle_401
+        _save_sync.TOKEN_PROVIDER = self._token_manager.get_access_token
         self._right_click_blocker = PickRightClickBlocker(self)
         self._right_click_blocker.right_cancel_requested.connect(
             self._request_pick_cancel_by_right
@@ -303,9 +314,10 @@ class Mywindow(QMainWindow):
         self.monitor_controller.user_came_back.connect(self._on_user_came_back)
 
         self.sync_controller = SyncController(
-            token_provider=lambda: self.token,
+            token_provider=self._token_manager.get_access_token,
             username_provider=lambda: self.username,
             parent=self,
+            token_manager=self._token_manager,
         )
         self.sync_controller.status_updated.connect(self.update_status_bar)
         self.sync_controller.auth_expired.connect(self._on_sync_auth_expired)
@@ -1879,11 +1891,16 @@ class Mywindow(QMainWindow):
         print(f"[MainWindow] 对话框返回值: {result}, QDialog.Accepted={QDialog.Accepted}")
         if result == QDialog.Accepted:
             print(f"[MainWindow] 登录成功, username={dialog.username}")
-            self._apply_login_success(dialog.token, dialog.username)
+            self._apply_login_success(
+                dialog.token, dialog.username, dialog.refresh_token)
         else:
             print(f"[MainWindow] 登录对话框未返回 Accepted, 返回值: {result}")
 
-    def _apply_login_success(self, token, username):
+    def _apply_login_success(self, token, username, refresh_token=None):
+        self._token_manager.set_tokens(
+            token, refresh_token, username,
+            remember=bool(self._settings.get("rememberPassword", False)
+                          or self._settings.get("autoLogin", False)))
         self.token = token
         self.username = username
         self.account_button.setText(f"{username} ▾")
@@ -1907,27 +1924,60 @@ class Mywindow(QMainWindow):
     def _try_auto_login(self):
         if self.token:
             return
-        from util.credentials import get_auto_login_credentials
+        from util.credentials import get_auto_login_credentials, Settings
         creds = get_auto_login_credentials()
         if not creds:
             return
         username, password = creds
         self._autologin_username = username
-        from ui.login import LoginWorker
+        from ui.login import LoginWorker, RefreshWorker
+        from util.device import get_device_id
+        saved_refresh = None
+        if Settings().get("rememberPassword", False):
+            saved_refresh = self._token_manager.load_persisted(username)
         self._autologin_thread = QThread(self)
-        self._autologin_worker = LoginWorker(username, password)
+        if saved_refresh:
+            self._autologin_worker = RefreshWorker(saved_refresh, get_device_id())
+            self._autologin_thread.started.connect(self._autologin_worker.run)
+            self._autologin_worker.finished.connect(self._on_auto_refresh_result)
+            print(f"[MainWindow] 尝试用 refresh token 恢复登录: {username}")
+        else:
+            self._autologin_worker = LoginWorker(username, password, get_device_id())
+            self._autologin_thread.started.connect(self._autologin_worker.run)
+            self._autologin_worker.finished.connect(self._on_auto_login_result)
+            print(f"[MainWindow] 尝试自动登录: {username}")
         self._autologin_worker.moveToThread(self._autologin_thread)
-        self._autologin_thread.started.connect(self._autologin_worker.run)
-        self._autologin_worker.finished.connect(self._on_auto_login_result)
         self._autologin_worker.finished.connect(self._autologin_thread.quit)
-        self._autologin_thread.finished.connect(self._autologin_worker.deleteLater)
-        print(f"[MainWindow] 尝试自动登录: {username}")
+        self._autologin_worker.finished.connect(self._autologin_worker.deleteLater)
         self._autologin_thread.start()
 
-    def _on_auto_login_result(self, status, token):
+    def _on_auto_refresh_result(self, ok, token, refresh_token):
+        if ok and token:
+            self._apply_login_success(
+                token, getattr(self, "_autologin_username", ""), refresh_token)
+            return
+        self._token_manager.clear()
+        from util.credentials import get_auto_login_credentials
+        creds = get_auto_login_credentials()
+        if creds:
+            self._autologin_username, password = creds
+            from ui.login import LoginWorker
+            from util.device import get_device_id
+            self._autologin_thread = QThread(self)
+            self._autologin_worker = LoginWorker(
+                self._autologin_username, password, get_device_id())
+            self._autologin_worker.moveToThread(self._autologin_thread)
+            self._autologin_thread.started.connect(self._autologin_worker.run)
+            self._autologin_worker.finished.connect(self._on_auto_login_result)
+            self._autologin_worker.finished.connect(self._autologin_thread.quit)
+            self._autologin_worker.finished.connect(self._autologin_worker.deleteLater)
+            self._autologin_thread.start()
+
+    def _on_auto_login_result(self, status, token, refresh_token=None):
         from core.api import LoginStatus
         if status == LoginStatus.SUCCESS and token:
-            self._apply_login_success(token, getattr(self, "_autologin_username", ""))
+            self._apply_login_success(
+                token, getattr(self, "_autologin_username", ""), refresh_token)
         else:
             print("[MainWindow] 自动登录失败，需手动登录")
 
@@ -1943,6 +1993,7 @@ class Mywindow(QMainWindow):
 
     def _logout(self):
         print("[MainWindow] 用户点击退出登录")
+        self._token_manager.clear(revoke=True)
         self._clear_login_state()
         self.statusBar().showMessage("已退出登录", 3000)
         print("[MainWindow] 退出登录完成, UI 已恢复")

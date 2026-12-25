@@ -429,7 +429,9 @@ def sync_daily_from_client(
 
 # 为客户端程序提供获取令牌的API
 @app.post("/auth/token", response_model=dict, tags=["API Authentication"])
-def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(database.get_db)):
+def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(),
+                           db: Session = Depends(database.get_db),
+                           x_device_id: Optional[str] = Header(None, alias="X-Device-Id")):
     user = auth.authenticate_user(db, form_data.username, form_data.password)
     if not user:
         logger.warning(f"登录失败: 用户名或密码不正确 (username={form_data.username})")
@@ -439,8 +441,44 @@ def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db:
             headers={"WWW-Authenticate": "Bearer"},
         )
     access_token = auth.create_access_token(data={"sub": user.username})
+    refresh_token = auth.issue_refresh_token(db, user.id, x_device_id)
     logger.info(f"用户 {user.username} 登录成功。")
-    return {"access_token": access_token, "token_type": "bearer"}
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+    }
+
+
+@app.post("/auth/refresh", response_model=dict, tags=["API Authentication"])
+def refresh_access_token(payload: dict,
+                         db: Session = Depends(database.get_db),
+                         x_device_id: Optional[str] = Header(None, alias="X-Device-Id")):
+    raw = payload.get("refresh_token") if isinstance(payload, dict) else None
+    result = auth.validate_refresh_token(db, raw)
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="登录已过期，请重新登录",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    row, user = result
+    access_token, refresh_token = auth.rotate_refresh_token(db, row, user, x_device_id)
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+    }
+
+
+@app.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT, tags=["API Authentication"])
+def logout_device(payload: dict = None,
+                  current_user: models.User = Depends(auth.get_current_user),
+                  db: Session = Depends(database.get_db),
+                  x_device_id: Optional[str] = Header(None, alias="X-Device-Id")):
+    raw = payload.get("refresh_token") if isinstance(payload, dict) else None
+    auth.revoke_device_tokens(db, current_user.id, x_device_id, raw)
+    return None
 
 # 用户注册API
 @app.post("/auth/register", response_model=schemas.User, tags=["API Authentication"])

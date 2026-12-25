@@ -46,6 +46,9 @@ class FakeSession:
             raise item
         return item
 
+    def get(self, *a, **k):
+        return self.post(*a, **k)
+
 
 orig_get_session = api.get_session
 orig_backoff = api.RETRY_BACKOFF_SECONDS
@@ -59,43 +62,52 @@ def use(*results):
 
 
 try:
-    fake = use(Resp(200, {"access_token": "tok"}))
-    status, token = api.api_login("u", "p")
-    check("登录成功", status == api.LoginStatus.SUCCESS and token == "tok"
-          and fake.calls == 1)
+    fake = use(Resp(200, {"access_token": "tok", "refresh_token": "ref"}))
+    status, token, refresh = api.api_login("u", "p")
+    check("登录成功且返回令牌对", status == api.LoginStatus.SUCCESS
+          and token == "tok" and refresh == "ref" and fake.calls == 1)
+
+    fake = use(Resp(200, {"access_token": "new-tok", "refresh_token": "new-ref"}))
+    ok, new_access, new_refresh = api.api_refresh("ref", "dev-a")
+    check("刷新返回新令牌对", ok and new_access == "new-tok"
+          and new_refresh == "new-ref" and fake.calls == 1)
+    fake = use(Resp(401, {"detail": "expired"}))
+    check("刷新 401 返回失败", api.api_refresh("old") == (False, None, None))
+    fake = use(Resp(204))
+    check("登出成功", api.api_logout("tok", "ref", "dev-a") is True)
 
     fake = use(Resp(400, {"detail": "bad"}))
-    status, token = api.api_login("u", "p")
+    status, token, _refresh = api.api_login("u", "p")
     check("400 凭证错误", status == api.LoginStatus.INVALID_CREDENTIALS
           and token is None and fake.calls == 1)
 
     fake = use(Resp(401, {"detail": "bad"}))
-    status, _ = api.api_login("u", "p")
+    status, _token, _refresh = api.api_login("u", "p")
     check("401 凭证错误", status == api.LoginStatus.INVALID_CREDENTIALS
           and fake.calls == 1)
 
     fake = use(Resp(500, text="err"), Resp(200, {"access_token": "tok2"}))
-    status, token = api.api_login("u", "p")
+    status, token, _refresh = api.api_login("u", "p")
     check("登录 5xx 重试后成功", status == api.LoginStatus.SUCCESS
           and token == "tok2" and fake.calls == 2)
 
     fake = use(Resp(500), Resp(502), Resp(503))
-    status, token = api.api_login("u", "p")
+    status, token, _refresh = api.api_login("u", "p")
     check("登录 5xx 三次后失败", status == api.LoginStatus.NETWORK_ERROR
           and token is None and fake.calls == 3)
 
     fake = use(requests.Timeout("t"), requests.Timeout("t"), requests.Timeout("t"))
-    status, _ = api.api_login("u", "p")
+    status, _token, _refresh = api.api_login("u", "p")
     check("登录超时三次后失败", status == api.LoginStatus.NETWORK_ERROR
           and fake.calls == 3)
 
     fake = use(Resp(200, {"other": 1}))
-    status, token = api.api_login("u", "p")
+    status, token, _refresh = api.api_login("u", "p")
     check("成功响应缺 token", status == api.LoginStatus.UNKNOWN_ERROR
           and token is None)
 
     fake = use(Resp(200, None, json_error=True))
-    status, token = api.api_login("u", "p")
+    status, token, _refresh = api.api_login("u", "p")
     check("畸形 JSON 返回未知错误", status == api.LoginStatus.UNKNOWN_ERROR
           and token is None)
 

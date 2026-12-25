@@ -1,16 +1,20 @@
+import hashlib
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
+from typing import Tuple
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 
-from . import models, schemas, database 
+from . import models, schemas, database
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 30 
+ACCESS_TOKEN_EXPIRE_MINUTES = 30
+REFRESH_TOKEN_EXPIRE_DAYS = 30
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
 
 
@@ -32,6 +36,89 @@ def create_access_token(data: dict):
     to_encode.update({"exp": expire})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
+
+
+def _hash_refresh_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def issue_refresh_token(db: Session, user_id: int, device_id: str = None) -> str:
+    now = datetime.now(timezone.utc)
+    raw_token = secrets.token_urlsafe(48)
+    db.add(models.RefreshToken(
+        user_id=user_id,
+        token_hash=_hash_refresh_token(raw_token),
+        device_id=device_id,
+        created_at=now.replace(tzinfo=None),
+        expires_at=(now + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)).replace(tzinfo=None),
+    ))
+    db.commit()
+    return raw_token
+
+
+def validate_refresh_token(db: Session, raw_token: str):
+    if not raw_token:
+        return None
+    row = db.query(models.RefreshToken).filter_by(
+        token_hash=_hash_refresh_token(raw_token)
+    ).first()
+    if row is None:
+        return None
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if row.expires_at <= now:
+        return None
+    if row.replaced_by is not None:
+        db.query(models.RefreshToken).filter(
+            models.RefreshToken.user_id == row.user_id,
+            models.RefreshToken.revoked_at.is_(None),
+        ).update({"revoked_at": now})
+        db.commit()
+        return None
+    if row.revoked_at is not None:
+        return None
+    user = db.query(models.User).filter_by(id=row.user_id).first()
+    if user is None:
+        return None
+    return row, user
+
+
+def rotate_refresh_token(db: Session, row: models.RefreshToken,
+                         user: models.User, device_id: str = None) -> Tuple[str, str]:
+    """轮换刷新令牌：作废旧令牌，签发新的 access + refresh。"""
+    now = datetime.now(timezone.utc)
+    new_raw = secrets.token_urlsafe(48)
+    new_hash = _hash_refresh_token(new_raw)
+    row.revoked_at = now.replace(tzinfo=None)
+    row.replaced_by = new_hash
+    db.add(models.RefreshToken(
+        user_id=user.id,
+        token_hash=new_hash,
+        device_id=device_id or row.device_id,
+        created_at=now.replace(tzinfo=None),
+        expires_at=(now + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)).replace(tzinfo=None),
+    ))
+    db.commit()
+    access_token = create_access_token(data={"sub": user.username})
+    return access_token, new_raw
+
+
+def revoke_device_tokens(db: Session, user_id: int, device_id: str = None,
+                         raw_token: str = None) -> int:
+    """登出只吊销当前设备（按 device_id 或所给 refresh token 精确匹配）。"""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    q = db.query(models.RefreshToken).filter(
+        models.RefreshToken.user_id == user_id,
+        models.RefreshToken.revoked_at.is_(None),
+    )
+    if raw_token:
+        q = q.filter(models.RefreshToken.token_hash == _hash_refresh_token(raw_token))
+    elif device_id:
+        q = q.filter(models.RefreshToken.device_id == device_id)
+    else:
+        return 0
+    count = q.update({"revoked_at": now})
+    db.commit()
+    return count
 
 
 

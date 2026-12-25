@@ -17,10 +17,11 @@ class SyncController(QObject):
 
     def __init__(self, token_provider: Callable[[], Optional[str]],
                  username_provider: Optional[Callable[[], Optional[str]]] = None,
-                 parent=None):
+                 parent=None, token_manager=None):
         super().__init__(parent)
         self._token_provider = token_provider
         self._username_provider = username_provider
+        self._token_manager = token_manager
         self._thread = None
         self._worker = None
 
@@ -31,6 +32,8 @@ class SyncController(QObject):
         worker_kwargs = {}
         if self._username_provider is not None:
             worker_kwargs["username_provider"] = self._username_provider
+        if self._token_manager is not None:
+            worker_kwargs["token_manager"] = self._token_manager
         self._worker = ApiSyncWorker(self._token_provider, **worker_kwargs)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.start_service)

@@ -6,23 +6,37 @@ from PySide6.QtWidgets import (
     QFormLayout, QComboBox, QCheckBox
 )
 
-from core.api import api_login, LoginStatus, BASE_URL
+from core.api import api_login, api_refresh, LoginStatus, BASE_URL
 from util import credentials
 
 
 class LoginWorker(QObject):
-    finished = Signal(LoginStatus, str)
+    finished = Signal(LoginStatus, str, str)
 
-    def __init__(self, username, password):
+    def __init__(self, username, password, device_id=None):
         super().__init__()
         self.username = username
         self.password = password
+        self.device_id = device_id
 
     def run(self):
         print("LoginWorker: 开始在后台线程中执行登录...")
-        status, token = api_login(self.username, self.password)
-        self.finished.emit(status, token)
+        status, token, refresh = api_login(self.username, self.password, self.device_id)
+        self.finished.emit(status, token, refresh)
         print("LoginWorker: 任务完成，已发出 finished 信号。")
+
+
+class RefreshWorker(QObject):
+    finished = Signal(bool, str, str)
+
+    def __init__(self, refresh_token, device_id=None):
+        super().__init__()
+        self.refresh_token = refresh_token
+        self.device_id = device_id
+
+    def run(self):
+        ok, access, refresh = api_refresh(self.refresh_token, self.device_id)
+        self.finished.emit(ok, access or "", refresh or "")
 
 
 class LoginDialog(QDialog):
@@ -100,6 +114,7 @@ class LoginDialog(QDialog):
         main_layout.addWidget(self.tips_label)
 
         self.token = None
+        self.refresh_token = None
         self.username = None
         self.worker_thread = None
 
@@ -151,7 +166,8 @@ class LoginDialog(QDialog):
         self.tips_label.setText("正在登录中，请稍候...")
 
         self.worker_thread = QThread()
-        self.worker = LoginWorker(username_text, password_text)
+        from util.device import get_device_id
+        self.worker = LoginWorker(username_text, password_text, get_device_id())
         self.worker.moveToThread(self.worker_thread)
 
         self.worker_thread.started.connect(self.worker.run)
@@ -163,12 +179,13 @@ class LoginDialog(QDialog):
         print(f"LoginDialog: 启动登录线程, username={username_text}")
         self.worker_thread.start()
 
-    def handle_login_result(self, status, token):
+    def handle_login_result(self, status, token, refresh_token=None):
         print(f"LoginDialog: 已收到后台结果 -> Status: {status}, Token: {'Yes' if token else 'No'}")
         self.login_accept.setEnabled(True)
 
         if status == LoginStatus.SUCCESS:
             self.token = token
+            self.refresh_token = refresh_token
             self.username = self.user_combo.currentText().strip()
             self._persist_credentials()
             print(f"LoginDialog: 即将调用 accept(), username={self.username}")

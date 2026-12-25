@@ -222,6 +222,26 @@ class ServerSaveFile(Base):
     version = relationship("ServerSaveVersion", back_populates="files")
 
 
+# 刷新令牌（按设备一条或支持轮换；只存 SHA-256 哈希）
+class RefreshToken(Base):
+    __tablename__ = "refresh_tokens"
+    __table_args__ = (
+        Index("ix_refresh_tokens_user_device", "user_id", "device_id"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"),
+                     nullable=False, index=True)
+    token_hash = Column(String(64), nullable=False, unique=True, index=True)
+    device_id = Column(String(64), nullable=True)
+    expires_at = Column(DateTime, nullable=False)
+    revoked_at = Column(DateTime, nullable=True)
+    replaced_by = Column(String(64), nullable=True)
+    created_at = Column(DateTime, nullable=False)
+
+    user = relationship("User")
+
+
 # 云同步活动设备（每个用户仅一个；用于“新设备接管云同步”）
 class ServerCloudSession(Base):
     __tablename__ = 'server_cloud_sessions'

@@ -97,6 +97,37 @@ def clear_password(username: str) -> None:
         Settings().set("savedPasswords", store)
 
 
+# ---------------- 刷新令牌 ----------------
+
+def save_refresh_token(username: str, token: str) -> None:
+    if not username or not token:
+        return
+    store = dict(Settings().get("savedRefreshTokens", {}) or {})
+    store[username] = _b64(_protect(token.encode("utf-8")))
+    Settings().set("savedRefreshTokens", store)
+
+
+def get_refresh_token(username: str) -> Optional[str]:
+    store = dict(Settings().get("savedRefreshTokens", {}) or {})
+    blob = store.get(username)
+    if not blob:
+        return None
+    raw = _unprotect(_unb64(blob))
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except Exception:
+        return None
+
+
+def clear_refresh_token(username: str) -> None:
+    store = dict(Settings().get("savedRefreshTokens", {}) or {})
+    if username in store:
+        del store[username]
+        Settings().set("savedRefreshTokens", store)
+
+
 # ---------------- 自动登录 ----------------
 
 def set_auto_login(enabled: bool, username: str = "") -> None:
